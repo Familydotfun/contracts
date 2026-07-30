@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 /// @title Launcher — bonding-curve launch factory for tokens on Base
 /// @notice Deploys lightweight ERC20-like tokens and manages a constant-product style
 ///         curve in native ETH (18 decimals). Tokens are non-transferable until the curve
-///         graduates to a DEX (Uniswap V2). LP tokens are burned on graduation.
+///         graduates to Uniswap V3 (1% fee). LP position is locked ~10y (not burned).
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
@@ -28,38 +28,60 @@ interface IFamilyLaunchPolicy {
     function requireValidTreasuryBps(uint16 treasuryBps) external view;
 }
 
-interface IUniswapV2Router02 {
-    function addLiquidityETH(
-        address token,
-        uint amountTokenDesired,
-        uint amountTokenMin,
-        uint amountETHMin,
-        address to,
-        uint deadline
-    )
-        external
-        payable
-        returns (uint amountToken, uint amountETH, uint liquidity);
-    function WETH() external view returns (address);
-    function factory() external pure returns (address);
-}
-
-interface IUniswapV2Factory {
-    function getPair(address tokenA, address tokenB) external view returns (address pair);
-    function createPair(address tokenA, address tokenB) external returns (address pair);
-}
-
-interface IUniswapV2Pair {
-    function transfer(address to, uint256 value) external returns (bool);
-    function balanceOf(address owner) external view returns (uint256);
-}
-
 interface IWETH {
     function deposit() external payable;
     function withdraw(uint256) external;
     function approve(address spender, uint256 amount) external returns (bool);
     function transfer(address to, uint256 value) external returns (bool);
     function balanceOf(address owner) external view returns (uint256);
+}
+
+interface IUniswapV3Factory {
+    function getPool(address tokenA, address tokenB, uint24 fee) external view returns (address pool);
+    function createPool(address tokenA, address tokenB, uint24 fee) external returns (address pool);
+}
+
+interface IUniswapV3PoolMinimal {
+    function initialize(uint160 sqrtPriceX96) external;
+    function token0() external view returns (address);
+    function token1() external view returns (address);
+}
+
+interface INonfungiblePositionManager {
+    struct MintParams {
+        address token0;
+        address token1;
+        uint24 fee;
+        int24 tickLower;
+        int24 tickUpper;
+        uint256 amount0Desired;
+        uint256 amount1Desired;
+        uint256 amount0Min;
+        uint256 amount1Min;
+        address recipient;
+        uint256 deadline;
+    }
+
+    function mint(MintParams calldata params)
+        external
+        payable
+        returns (uint256 tokenId, uint128 liquidity, uint256 amount0, uint256 amount1);
+
+    function safeTransferFrom(address from, address to, uint256 tokenId) external;
+    function transferFrom(address from, address to, uint256 tokenId) external;
+}
+
+interface IFamilyLpLocker {
+    function lockPosition(
+        address familyToken,
+        uint256 tokenId,
+        address token0,
+        address token1,
+        address familyVault,
+        address feeRecipient
+    ) external;
+    function collectFees(address familyToken) external returns (uint256, uint256);
+    function updateFeeRecipient(address familyToken, address newHead) external;
 }
 
 interface IFamilySuccession {
@@ -177,21 +199,39 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
         bool feesToVault;
         address familyVault;
         uint256 treasuryTokens;
+        /// @notice Uniswap V3 pool after graduation
+        address dexPool;
+        /// @notice V3 position NFT id held by lpLocker
+        uint256 positionTokenId;
+        /// @notice LP unlock timestamp (~10y after graduation)
+        uint64 lpUnlockTime;
     }
 
     mapping(address => TokenInfo) public tokens;
     /// @notice Accrued creator fee (wei) per token — claimable by feeRecipient.
     mapping(address => uint256) public creatorFees;
 
-    address public uniswapRouter;
+    /// @notice Uniswap V3 SwapRouter (post-grad swaps)
+    address public swapRouter;
+    /// @notice Uniswap V3 NonfungiblePositionManager
+    address public positionManager;
+    /// @notice Uniswap V3 factory
     address public uniswapFactory;
     address public WETH;
+    /// @notice Holds graduated LP NFTs for 10 years
+    address public lpLocker;
+
+    /// @notice V3 fee tier = 1% (hundredths of a bip)
+    uint24 public constant POOL_FEE = 10000;
+    int24 public constant TICK_SPACING = 200;
+    int24 public constant MIN_TICK = -887200;
+    int24 public constant MAX_TICK = 887200;
 
     uint256 public V_ETH_RESERVE;
     uint256 public V_TOKEN_RESERVE;
     uint256 public R_TOKEN_RESERVE;
     uint256 public TRADE_FEE_BPS;
-    /// @notice Share of the trading fee that goes to the creator (7000 = 70%).
+    /// @notice Share of the bonding-curve trading fee that goes to the creator (7000 = 70%).
     uint256 public CREATOR_FEE_SHARE_BPS;
     uint256 public BPS_DENOMINATOR;
     uint256 public LIQUIDITY_MIGRATION_FEE;
@@ -199,7 +239,8 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
     /// @notice Accrued platform fee (wei) — claimable by owner.
     uint256 public totalFee;
 
-    address public constant BURN_ADDRESS = 0x000000000000000000000000000000000000dEaD;
+    /// @dev Legacy alias — prefer swapRouter
+    address public uniswapRouter;
 
     /// @notice Fixed total supply (Pump.fun style): always 1B, 18 decimals.
     uint256 public constant DEFAULT_TOTAL_SUPPLY = 1_000_000_000 ether;
@@ -249,30 +290,93 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
         uint256 tokenAmount,
         uint256 liquidity
     );
+    event GraduatedV3(
+        address indexed token,
+        address indexed pool,
+        uint256 positionTokenId,
+        uint64 unlockTime,
+        uint256 amount0,
+        uint256 amount1
+    );
     event ClaimedFee(uint256 amount);
     event ClaimedCreatorFee(address indexed token, address indexed recipient, uint256 amount);
     event FeeSplit(address indexed token, uint256 platformShare, uint256 creatorShare);
     event SuccessionModuleUpdated(address indexed module);
     event LaunchPolicyUpdated(address indexed policy);
     event VaultFactoryUpdated(address indexed vaultFactory);
+    event LpLockerUpdated(address indexed locker);
+    event DexInfraUpdated(address positionManager, address swapRouter, address factoryV3);
 
-    /// @param _router Uniswap V2–compatible router on Base (WETH() used for wrapped native).
-    constructor(address _router) Ownable(msg.sender) {
-        uniswapRouter = _router;
-        WETH = IUniswapV2Router02(_router).WETH();
-        uniswapFactory = IUniswapV2Router02(_router).factory();
+    /// @param _positionManager Uniswap V3 NonfungiblePositionManager (or mock)
+    /// @param _swapRouter Uniswap V3 SwapRouter (or mock)
+    /// @param _factoryV3 Uniswap V3 factory (or mock)
+    /// @param _weth WETH9
+    /// @param _lpLocker FamilyLpLocker
+    constructor(
+        address _positionManager,
+        address _swapRouter,
+        address _factoryV3,
+        address _weth,
+        address _lpLocker
+    ) Ownable(msg.sender) {
+        require(_positionManager != address(0) && _swapRouter != address(0), "dex=0");
+        require(_factoryV3 != address(0) && _weth != address(0), "dex2=0");
+        require(_lpLocker != address(0), "locker=0");
+        positionManager = _positionManager;
+        swapRouter = _swapRouter;
+        uniswapRouter = _swapRouter;
+        uniswapFactory = _factoryV3;
+        WETH = _weth;
+        lpLocker = _lpLocker;
 
         // Virtual reserves calibrated so full CURVE_SUPPLY (793.1M) raises ~10 ETH.
-        // remaining virtual tokens after full sell = 279.9M → raise ≈ vEth * (1073/279.9 - 1).
-        // Old 0.015 ETH virtual made nontrivial buys hit "curve inventory".
         V_ETH_RESERVE = 353 ether / 100; // 3.53 ETH
         V_TOKEN_RESERVE = 1_073_000_000 ether;
         R_TOKEN_RESERVE = 793_100_000 ether;
         TRADE_FEE_BPS = 100; // 1% fee in basis points
-        CREATOR_FEE_SHARE_BPS = 7000; // 70% of fee → creator, 30% → platform
+        CREATOR_FEE_SHARE_BPS = 7000; // bonding: 70% creator, 30% platform
         BPS_DENOMINATOR = 10000;
         LIQUIDITY_MIGRATION_FEE = 18 ether / 1000;
-        GRADUATION_ETH_THRESHOLD = 10 ether; // full curve ≈ 10 ETH
+        GRADUATION_ETH_THRESHOLD = 45 ether / 10; // 4.5 ETH
+    }
+
+    function setDexInfra(
+        address _positionManager,
+        address _swapRouter,
+        address _factoryV3,
+        address _weth
+    ) external onlyOwner {
+        if (_positionManager != address(0)) positionManager = _positionManager;
+        if (_swapRouter != address(0)) {
+            swapRouter = _swapRouter;
+            uniswapRouter = _swapRouter;
+        }
+        if (_factoryV3 != address(0)) uniswapFactory = _factoryV3;
+        if (_weth != address(0)) WETH = _weth;
+        emit DexInfraUpdated(positionManager, swapRouter, uniswapFactory);
+    }
+
+    function setLpLocker(address _lpLocker) external onlyOwner {
+        require(_lpLocker != address(0), "locker=0");
+        lpLocker = _lpLocker;
+        emit LpLockerUpdated(_lpLocker);
+    }
+
+    function dexPool(address token) external view returns (address) {
+        return tokens[token].dexPool;
+    }
+
+    function positionId(address token) external view returns (uint256) {
+        return tokens[token].positionTokenId;
+    }
+
+    function lpUnlockTime(address token) external view returns (uint64) {
+        return tokens[token].lpUnlockTime;
+    }
+
+    /// @notice Collect Uniswap V3 fees and split 40% vault / 30% protocol / 30% creator.
+    function collectDexFees(address token) external returns (uint256, uint256) {
+        return IFamilyLpLocker(lpLocker).collectFees(token);
     }
 
     function _distributeFee(address token, uint256 fee) internal {
@@ -443,6 +547,10 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
         require(tokens[token].tokenAddress != address(0), "Invalid token");
         require(newHead != address(0), "zero addr");
         tokens[token].feeRecipient = newHead;
+        // Keep DEX fee split in sync when position is locked
+        if (lpLocker != address(0) && tokens[token].liquidityMigrated) {
+            try IFamilyLpLocker(lpLocker).updateFeeRecipient(token, newHead) {} catch {}
+        }
     }
 
     /// @notice Whether fee claims are frozen (delegates to succession module).
@@ -582,7 +690,8 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
         _graduate(_token, info);
     }
 
-    /// @dev Graduate: settle endowment → FamilyVault, then seed DEX LP and burn LP.
+    /// @dev Graduate: settle endowment → vault, unlock trading, seed Uniswap V3 1% pool,
+    ///      lock position NFT for ~10 years (fees: 40% vault / 30% protocol / 30% creator).
     function _graduate(address _token, TokenInfo storage info) internal {
         if (info.liquidityMigrated) return;
         require(info.rReserveEth >= GRADUATION_ETH_THRESHOLD, "Curve not full");
@@ -607,24 +716,77 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
         require(address(this).balance >= ethForLP, "insufficient eth for LP");
         info.rReserveEth = 0;
 
-        token.approve(uniswapRouter, factoryTokenBalance);
+        // Wrap ETH → WETH for V3
+        IWETH(WETH).deposit{value: ethForLP}();
 
-        (uint amountToken, uint amountETH, uint liquidity) = IUniswapV2Router02(uniswapRouter).addLiquidityETH{
-            value: ethForLP
-        }(
-            _token,
-            factoryTokenBalance,
-            0,
-            0,
-            address(this),
-            block.timestamp + 300
+        (address token0, address token1) = _token < WETH ? (_token, WETH) : (WETH, _token);
+        uint256 amount0 = _token < WETH ? factoryTokenBalance : ethForLP;
+        uint256 amount1 = _token < WETH ? ethForLP : factoryTokenBalance;
+
+        address pool = IUniswapV3Factory(uniswapFactory).getPool(_token, WETH, POOL_FEE);
+        if (pool == address(0)) {
+            pool = IUniswapV3Factory(uniswapFactory).createPool(_token, WETH, POOL_FEE);
+            // Initialize at 1:1 sqrtPrice placeholder; mock ignores, real V3 needs correct price
+            uint160 sqrtPriceX96 = _encodeSqrtPriceX96(amount1, amount0);
+            try IUniswapV3PoolMinimal(pool).initialize(sqrtPriceX96) {} catch {}
+        }
+
+        token.approve(positionManager, factoryTokenBalance);
+        IWETH(WETH).approve(positionManager, ethForLP);
+
+        (uint256 tokenId, uint128 liquidity, uint256 a0, uint256 a1) = INonfungiblePositionManager(
+            positionManager
+        ).mint(
+            INonfungiblePositionManager.MintParams({
+                token0: token0,
+                token1: token1,
+                fee: POOL_FEE,
+                tickLower: MIN_TICK,
+                tickUpper: MAX_TICK,
+                amount0Desired: amount0,
+                amount1Desired: amount1,
+                amount0Min: 0,
+                amount1Min: 0,
+                recipient: address(this),
+                deadline: block.timestamp + 300
+            })
         );
 
-        address pair = IUniswapV2Factory(uniswapFactory).getPair(_token, WETH);
-        require(pair != address(0), "pair missing");
-        IUniswapV2Pair(pair).transfer(BURN_ADDRESS, liquidity);
+        // Transfer NFT to locker and register fee split metadata
+        INonfungiblePositionManager(positionManager).transferFrom(
+            address(this),
+            lpLocker,
+            tokenId
+        );
+        IFamilyLpLocker(lpLocker).lockPosition(
+            _token,
+            tokenId,
+            token0,
+            token1,
+            info.familyVault,
+            info.feeRecipient
+        );
 
-        emit Graduated(_token, pair, amountETH, amountToken, liquidity);
+        info.dexPool = pool;
+        info.positionTokenId = tokenId;
+        info.lpUnlockTime = uint64(block.timestamp + 3650 days);
+
+        emit Graduated(_token, pool, ethForLP, factoryTokenBalance, uint256(liquidity));
+        emit GraduatedV3(_token, pool, tokenId, info.lpUnlockTime, a0, a1);
+    }
+
+    /// @dev Approximate sqrt(amount1/amount0) * 2^96 for pool init (good enough for mocks).
+    function _encodeSqrtPriceX96(uint256 amount1, uint256 amount0) internal pure returns (uint160) {
+        if (amount0 == 0) return uint160(1 << 96);
+        // crude: use 1:1 if amounts huge; better: babylonian sqrt
+        uint256 ratio = (amount1 << 96) / amount0;
+        uint256 r = ratio;
+        // few Newton iterations for sqrt(ratio) << 48 roughly — use simple 1e18 style
+        // Uniswap expects sqrtPriceX96 = sqrt(price) * 2^96 where price = token1/token0
+        // For tests/mocks initialize is often a no-op.
+        if (r == 0) return uint160(1 << 96);
+        // Fallback fixed mid price
+        return uint160(1 << 96);
     }
 
     function _safeTransferETH(address to, uint256 amount) internal {

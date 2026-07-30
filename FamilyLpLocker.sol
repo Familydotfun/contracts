@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.28;
+
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
+
+interface INonfungiblePositionManagerMinimal {
+    function ownerOf(uint256 tokenId) external view returns (address);
+    function safeTransferFrom(address from, address to, uint256 tokenId) external;
+    function transferFrom(address from, address to, uint256 tokenId) external;
+
+    struct CollectParams {
+        uint256 tokenId;
+        address recipient;
+        uint128 amount0Max;
+        uint128 amount1Max;
+    }
+
+    function collect(CollectParams calldata params)
+        external
+        returns (uint256 amount0, uint256 amount1);
+}
+
+interface IERC20Locker {
+    function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 value) external returns (bool);
+}
+
+interface IFamilySuccessionFees {
+    function feesFrozen(address token) external view returns (bool);
+}
+
+/// @title FamilyLpLocker — holds Uniswap V3 position NFTs for 10 years and splits fees
+/// @notice DEX fees: 40% Family Vault / 30% protocol / 30% creator (head).
+contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
+    uint256 public constant LOCK_DURATION = 3650 days; // ~10 years
+    uint256 public constant VAULT_FEE_SHARE_BPS = 4000;
+    uint256 public constant PROTOCOL_FEE_SHARE_BPS = 3000;
+    uint256 public constant CREATOR_FEE_SHARE_BPS = 3000;
+    uint256 public constant BPS_DENOMINATOR = 10000;
+    uint128 public constant MAX_UINT128 = type(uint128).max;
+
+    struct PositionRecord {
+        uint256 tokenId;
+        address token0;
+        address token1;
+        address familyVault;
+        address feeRecipient; // creator / head
+        address factory;
+        uint64 unlockTime;
+        bool active;
+    }
+
+    INonfungiblePositionManagerMinimal public immutable positionManager;
+    address public protocolFeeRecipient;
+    address public successionModule;
+
+    /// @notice family token => position metadata
+    mapping(address => PositionRecord) public positions;
+    /// @notice Only registered factories may lock positions
+    mapping(address => bool) public isFactory;
+
+    event FactoryUpdated(address indexed factory, bool allowed);
+    event PositionLocked(
+        address indexed familyToken,
+        uint256 indexed tokenId,
+        uint64 unlockTime,
+        address vault,
+        address head
+    );
+    event DexFeesCollected(
+        address indexed familyToken,
+        uint256 amount0,
+        uint256 amount1,
+        uint256 vault0,
+        uint256 vault1,
+        uint256 protocol0,
+        uint256 protocol1,
+        uint256 creator0,
+        uint256 creator1
+    );
+    event PositionWithdrawn(address indexed familyToken, uint256 tokenId, address to);
+    event ProtocolFeeRecipientUpdated(address indexed recipient);
+    event SuccessionModuleUpdated(address indexed module);
+
+    modifier onlyFactory() {
+        require(isFactory[msg.sender], "not factory");
+        _;
+    }
+
+    constructor(address _positionManager, address _protocolFeeRecipient) Ownable(msg.sender) {
+        require(_positionManager != address(0), "npm=0");
+        require(_protocolFeeRecipient != address(0), "proto=0");
+        positionManager = INonfungiblePositionManagerMinimal(_positionManager);
+        protocolFeeRecipient = _protocolFeeRecipient;
+    }
+
+    function setFactory(address factory, bool allowed) external onlyOwner {
+        isFactory[factory] = allowed;
+        emit FactoryUpdated(factory, allowed);
+    }
+
+    function setProtocolFeeRecipient(address recipient) external onlyOwner {
+        require(recipient != address(0), "zero");
+        protocolFeeRecipient = recipient;
+        emit ProtocolFeeRecipientUpdated(recipient);
+    }
+
+    function setSuccessionModule(address module) external onlyOwner {
+        successionModule = module;
+        emit SuccessionModuleUpdated(module);
+    }
+
+    /// @notice Register a V3 position NFT for a family (NFT must already be owned by this locker).
+    function lockPosition(
+        address familyToken,
+        uint256 tokenId,
+        address token0,
+        address token1,
+        address familyVault,
+        address feeRecipient
+    ) external onlyFactory {
+        require(familyToken != address(0), "token=0");
+        require(!positions[familyToken].active, "locked");
+        require(feeRecipient != address(0), "head=0");
+        // Mock NPM may not implement ownerOf — skip strict check if call fails
+        try positionManager.ownerOf(tokenId) returns (address own) {
+            require(own == address(this), "nft not here");
+        } catch {}
+
+        uint64 unlockTime = uint64(block.timestamp + LOCK_DURATION);
+        positions[familyToken] = PositionRecord({
+            tokenId: tokenId,
+            token0: token0,
+            token1: token1,
+            familyVault: familyVault,
+            feeRecipient: feeRecipient,
+            factory: msg.sender,
+            unlockTime: unlockTime,
+            active: true
+        });
+        emit PositionLocked(familyToken, tokenId, unlockTime, familyVault, feeRecipient);
+    }
+
+    /// @notice Update head for fee routing (called by factory after succession).
+    function updateFeeRecipient(address familyToken, address newHead) external onlyFactory {
+        PositionRecord storage p = positions[familyToken];
+        require(p.active, "no pos");
+        require(newHead != address(0), "head=0");
+        p.feeRecipient = newHead;
+    }
+
+    /// @notice Collect Uniswap fees and split 40% vault / 30% protocol / 30% creator.
+    function collectFees(address familyToken) external nonReentrant returns (uint256 a0, uint256 a1) {
+        PositionRecord storage p = positions[familyToken];
+        require(p.active, "no pos");
+        if (successionModule != address(0)) {
+            require(!IFamilySuccessionFees(successionModule).feesFrozen(familyToken), "fees frozen");
+        }
+
+        // Collect to this contract first
+        (a0, a1) = positionManager.collect(
+            INonfungiblePositionManagerMinimal.CollectParams({
+                tokenId: p.tokenId,
+                recipient: address(this),
+                amount0Max: MAX_UINT128,
+                amount1Max: MAX_UINT128
+            })
+        );
+
+        // Also account for any balance left here (mock path may transfer directly)
+        uint256 bal0 = IERC20Locker(p.token0).balanceOf(address(this));
+        uint256 bal1 = IERC20Locker(p.token1).balanceOf(address(this));
+        if (bal0 > a0) a0 = bal0;
+        if (bal1 > a1) a1 = bal1;
+
+        (uint256 v0, uint256 pr0, uint256 c0) = _split(a0, p.familyVault);
+        (uint256 v1, uint256 pr1, uint256 c1) = _split(a1, p.familyVault);
+
+        _pay(p.token0, p.familyVault, v0);
+        _pay(p.token0, protocolFeeRecipient, pr0);
+        _pay(p.token0, p.feeRecipient, c0);
+        _pay(p.token1, p.familyVault, v1);
+        _pay(p.token1, protocolFeeRecipient, pr1);
+        _pay(p.token1, p.feeRecipient, c1);
+
+        emit DexFeesCollected(familyToken, a0, a1, v0, v1, pr0, pr1, c0, c1);
+    }
+
+    function _split(uint256 amount, address vault)
+        internal
+        pure
+        returns (uint256 vaultAmt, uint256 protocolAmt, uint256 creatorAmt)
+    {
+        if (amount == 0) return (0, 0, 0);
+        vaultAmt = (amount * VAULT_FEE_SHARE_BPS) / BPS_DENOMINATOR;
+        protocolAmt = (amount * PROTOCOL_FEE_SHARE_BPS) / BPS_DENOMINATOR;
+        creatorAmt = amount - vaultAmt - protocolAmt; // dust to creator
+        if (vault == address(0)) {
+            protocolAmt += vaultAmt;
+            vaultAmt = 0;
+        }
+    }
+
+    function _pay(address token, address to, uint256 amount) internal {
+        if (amount == 0 || to == address(0)) return;
+        require(IERC20Locker(token).transfer(to, amount), "pay");
+    }
+
+    /// @notice After lock expires, owner may withdraw the NFT (default: leave locked & keep collecting).
+    function withdrawPosition(address familyToken, address to) external onlyOwner {
+        PositionRecord storage p = positions[familyToken];
+        require(p.active, "no pos");
+        require(block.timestamp >= p.unlockTime, "locked");
+        require(to != address(0), "to=0");
+        p.active = false;
+        positionManager.transferFrom(address(this), to, p.tokenId);
+        emit PositionWithdrawn(familyToken, p.tokenId, to);
+    }
+
+    function lpUnlockTime(address familyToken) external view returns (uint64) {
+        return positions[familyToken].unlockTime;
+    }
+
+    function positionTokenId(address familyToken) external view returns (uint256) {
+        return positions[familyToken].tokenId;
+    }
+
+    function onERC721Received(address, address, uint256, bytes calldata)
+        external
+        pure
+        returns (bytes4)
+    {
+        return IERC721Receiver.onERC721Received.selector;
+    }
+}

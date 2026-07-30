@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 /// @title LauncherArc — USDC-native bonding-curve launch factory for Arc Network
 /// @notice Deploys lightweight ERC20-like tokens and manages a constant-product style
 ///         curve in USDC (6 decimals). Tokens are non-transferable until the curve
-///         graduates to a DEX (Uniswap V2 style). LP tokens are burned on graduation.
+///         graduates to Uniswap V3 (1% fee). LP position locked ~10y (not burned).
 /// @dev Optimized for Circle Arc L1 where USDC is the native gas and primary reserve asset.
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
@@ -29,28 +29,47 @@ interface IFamilyLaunchPolicy {
     function requireValidTreasuryBps(uint16 treasuryBps) external view;
 }
 
-interface IUniswapV2Router02 {
-    function addLiquidity(
-        address tokenA,
-        address tokenB,
-        uint amountADesired,
-        uint amountBDesired,
-        uint amountAMin,
-        uint amountBMin,
-        address to,
-        uint deadline
-    ) external returns (uint amountA, uint amountB, uint liquidity);
-    function factory() external pure returns (address);
+interface IUniswapV3Factory {
+    function getPool(address tokenA, address tokenB, uint24 fee) external view returns (address pool);
+    function createPool(address tokenA, address tokenB, uint24 fee) external returns (address pool);
 }
 
-interface IUniswapV2Factory {
-    function getPair(address tokenA, address tokenB) external view returns (address pair);
-    function createPair(address tokenA, address tokenB) external returns (address pair);
+interface IUniswapV3PoolMinimal {
+    function initialize(uint160 sqrtPriceX96) external;
 }
 
-interface IUniswapV2Pair {
-    function transfer(address to, uint256 value) external returns (bool);
-    function balanceOf(address owner) external view returns (uint256);
+interface INonfungiblePositionManager {
+    struct MintParams {
+        address token0;
+        address token1;
+        uint24 fee;
+        int24 tickLower;
+        int24 tickUpper;
+        uint256 amount0Desired;
+        uint256 amount1Desired;
+        uint256 amount0Min;
+        uint256 amount1Min;
+        address recipient;
+        uint256 deadline;
+    }
+    function mint(MintParams calldata params)
+        external
+        payable
+        returns (uint256 tokenId, uint128 liquidity, uint256 amount0, uint256 amount1);
+    function transferFrom(address from, address to, uint256 tokenId) external;
+}
+
+interface IFamilyLpLocker {
+    function lockPosition(
+        address familyToken,
+        uint256 tokenId,
+        address token0,
+        address token1,
+        address familyVault,
+        address feeRecipient
+    ) external;
+    function collectFees(address familyToken) external returns (uint256, uint256);
+    function updateFeeRecipient(address familyToken, address newHead) external;
 }
 
 interface IFamilySuccession {
@@ -158,15 +177,24 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
         address familyVault;
         /// @notice Absolute endowment token amount (immutable after launch).
         uint256 treasuryTokens;
+        address dexPool;
+        uint256 positionTokenId;
+        uint64 lpUnlockTime;
     }
 
     mapping(address => TokenInfo) public tokens;
     /// @notice Accrued creator fee (USDC raw) per token — claimable by feeRecipient.
     mapping(address => uint256) public creatorFees;
 
-    address public uniswapRouter;
+    address public swapRouter;
+    address public positionManager;
+    address public uniswapRouter; // alias → swapRouter
     address public uniswapFactory;
     address public USDC;
+    address public lpLocker;
+    uint24 public constant POOL_FEE = 10000;
+    int24 public constant MIN_TICK = -887200;
+    int24 public constant MAX_TICK = 887200;
 
     uint256 public V_USDC_RESERVE;
     uint256 public V_TOKEN_RESERVE;
@@ -196,8 +224,6 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
     /// @notice Deploys FamilyVault per family (swappable implementation).
     address public vaultFactory;
 
-    address public constant BURN_ADDRESS = 0x000000000000000000000000000000000000dEaD;
-
     event TokenLaunched(
         address indexed token,
         string name,
@@ -216,6 +242,14 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
     event CurveBuy(address indexed token, address indexed buyer, uint256 amount, uint256 cost);
     event CurveSell(address indexed token, address indexed seller, uint256 amount, uint256 refund);
     event Graduated(address indexed token, address indexed pair, uint256 usdcAmount, uint256 tokenAmount, uint256 liquidity);
+    event GraduatedV3(
+        address indexed token,
+        address indexed pool,
+        uint256 positionTokenId,
+        uint64 unlockTime,
+        uint256 amount0,
+        uint256 amount1
+    );
     event ClaimedFee(uint256 amount);
     event ClaimedCreatorFee(address indexed token, address indexed recipient, uint256 amount);
     event FeeSplit(address indexed token, uint256 platformShare, uint256 creatorShare);
@@ -223,24 +257,43 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
     event LaunchPolicyUpdated(address indexed policy);
     event VaultFactoryUpdated(address indexed vaultFactory);
 
-    /// @param _router Uniswap V2–compatible router on Arc.
-    /// @param _usdc   USDC contract address on Arc (embedded at base layer).
-    constructor(address _router, address _usdc) Ownable(msg.sender) {
-        uniswapRouter = _router;
+    /// @param _positionManager Uniswap V3 NPM (or mock)
+    /// @param _swapRouter Uniswap V3 SwapRouter (or mock)
+    /// @param _factoryV3 Uniswap V3 factory (or mock)
+    /// @param _usdc USDC on Arc
+    /// @param _lpLocker FamilyLpLocker
+    constructor(
+        address _positionManager,
+        address _swapRouter,
+        address _factoryV3,
+        address _usdc,
+        address _lpLocker
+    ) Ownable(msg.sender) {
+        require(_positionManager != address(0) && _swapRouter != address(0), "dex=0");
+        require(_factoryV3 != address(0) && _usdc != address(0) && _lpLocker != address(0), "dex2=0");
+        positionManager = _positionManager;
+        swapRouter = _swapRouter;
+        uniswapRouter = _swapRouter;
+        uniswapFactory = _factoryV3;
         USDC = _usdc;
-        uniswapFactory = IUniswapV2Router02(_router).factory();
+        lpLocker = _lpLocker;
 
-        // Virtual reserves calibrated so selling full CURVE_SUPPLY (793.1M of 1.073B virtual)
-        // raises ~$25k:  remaining virtual tokens = 279.9M → raise ≈ vUsdc * (1073/279.9 - 1).
-        // Old $15 virtual made any nontrivial initial buy request > inventory ("curve inventory").
-        V_USDC_RESERVE = 8_822_300_000; // ~$8,822.30 USDC (6 decimals)
+        V_USDC_RESERVE = 8_822_300_000;
         V_TOKEN_RESERVE = 1_073_000_000 ether;
         R_TOKEN_RESERVE = 793_100_000 ether;
-        TRADE_FEE_BPS = 100; // 1% fee in basis points
-        CREATOR_FEE_SHARE_BPS = 7000; // 70% of fee → creator, 30% → platform
+        TRADE_FEE_BPS = 100;
+        CREATOR_FEE_SHARE_BPS = 7000;
         BPS_DENOMINATOR = 10000;
-        LIQUIDITY_MIGRATION_FEE = 18_000_000; // $18 in USDC (6 decimals)
-        GRADUATION_USDC_THRESHOLD = 25_000_000_000; // $25,000 in USDC (6 decimals)
+        LIQUIDITY_MIGRATION_FEE = 18_000_000;
+        GRADUATION_USDC_THRESHOLD = 25_000_000_000;
+    }
+
+    function collectDexFees(address token) external returns (uint256, uint256) {
+        return IFamilyLpLocker(lpLocker).collectFees(token);
+    }
+
+    function dexPool(address token) external view returns (address) {
+        return tokens[token].dexPool;
     }
 
     /// @dev Split fee: creator share → vault (if feesToVault) or accrues for head claim; rest → platform.
@@ -420,6 +473,9 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
         require(tokens[token].tokenAddress != address(0), "Invalid token");
         require(newHead != address(0), "zero addr");
         tokens[token].feeRecipient = newHead;
+        if (lpLocker != address(0) && tokens[token].liquidityMigrated) {
+            try IFamilyLpLocker(lpLocker).updateFeeRecipient(token, newHead) {} catch {}
+        }
     }
 
     function feesFrozen(address token) public view returns (bool) {
@@ -580,20 +636,15 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
         _graduate(_token, info);
     }
 
-    /// @dev Internal graduate: settle Family endowment → vault, unlock trading, seed DEX LP, burn LP.
+    /// @dev Settle endowment, unlock trading, seed Uniswap V3 1% pool, lock NFT ~10y.
     function _graduate(address _token, TokenInfo storage info) internal {
         if (info.liquidityMigrated) return;
         require(info.rReserveUsdc >= GRADUATION_USDC_THRESHOLD, "Curve not full");
 
         LaunchToken token = LaunchToken(_token);
-
-        // Mark first so nested paths cannot re-graduate
         info.liquidityMigrated = true;
-
-        // 1. Unlock transfers
         token.enableTrading();
 
-        // 2. Settle Family endowment into vault (carved from factory inventory; non-sellable)
         uint256 factoryTokenBalance = token.balanceOf(address(this));
         uint256 endow = info.treasuryTokens;
         if (endow > 0 && info.familyVault != address(0)) {
@@ -605,34 +656,58 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
             emit EndowmentSettled(_token, info.familyVault, endow);
         }
 
-        // 3. Remaining inventory + raised USDC → DEX
         require(factoryTokenBalance > 0, "no tokens for LP");
         uint256 usdcForLP = info.rReserveUsdc;
         require(IERC20(USDC).balanceOf(address(this)) >= usdcForLP, "insufficient USDC for LP");
         info.rReserveUsdc = 0;
 
-        // 4. Approve router
-        token.approve(uniswapRouter, factoryTokenBalance);
-        IERC20(USDC).approve(uniswapRouter, usdcForLP);
+        (address token0, address token1) = _token < USDC ? (_token, USDC) : (USDC, _token);
+        uint256 amount0 = _token < USDC ? factoryTokenBalance : usdcForLP;
+        uint256 amount1 = _token < USDC ? usdcForLP : factoryTokenBalance;
 
-        // 5. Add liquidity (USDC / Token)
-        (uint amountToken, uint amountUsdc, uint liquidity) = IUniswapV2Router02(uniswapRouter).addLiquidity(
-            _token,
-            USDC,
-            factoryTokenBalance,
-            usdcForLP,
-            0,
-            0,
-            address(this),
-            block.timestamp + 300
+        address pool = IUniswapV3Factory(uniswapFactory).getPool(_token, USDC, POOL_FEE);
+        if (pool == address(0)) {
+            pool = IUniswapV3Factory(uniswapFactory).createPool(_token, USDC, POOL_FEE);
+            try IUniswapV3PoolMinimal(pool).initialize(uint160(1 << 96)) {} catch {}
+        }
+
+        token.approve(positionManager, factoryTokenBalance);
+        IERC20(USDC).approve(positionManager, usdcForLP);
+
+        (uint256 tokenId, uint128 liquidity, uint256 a0, uint256 a1) = INonfungiblePositionManager(
+            positionManager
+        ).mint(
+            INonfungiblePositionManager.MintParams({
+                token0: token0,
+                token1: token1,
+                fee: POOL_FEE,
+                tickLower: MIN_TICK,
+                tickUpper: MAX_TICK,
+                amount0Desired: amount0,
+                amount1Desired: amount1,
+                amount0Min: 0,
+                amount1Min: 0,
+                recipient: address(this),
+                deadline: block.timestamp + 300
+            })
         );
 
-        // 6. Burn LP (permanent lock — no LP rug)
-        address pair = IUniswapV2Factory(uniswapFactory).getPair(_token, USDC);
-        require(pair != address(0), "pair missing");
-        IUniswapV2Pair(pair).transfer(BURN_ADDRESS, liquidity);
+        INonfungiblePositionManager(positionManager).transferFrom(address(this), lpLocker, tokenId);
+        IFamilyLpLocker(lpLocker).lockPosition(
+            _token,
+            tokenId,
+            token0,
+            token1,
+            info.familyVault,
+            info.feeRecipient
+        );
 
-        emit Graduated(_token, pair, amountUsdc, amountToken, liquidity);
+        info.dexPool = pool;
+        info.positionTokenId = tokenId;
+        info.lpUnlockTime = uint64(block.timestamp + 3650 days);
+
+        emit Graduated(_token, pool, usdcForLP, factoryTokenBalance, uint256(liquidity));
+        emit GraduatedV3(_token, pool, tokenId, info.lpUnlockTime, a0, a1);
     }
 
     function updateReserves(
