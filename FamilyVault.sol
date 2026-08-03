@@ -13,6 +13,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 interface IERC20Minimal {
     function balanceOf(address account) external view returns (uint256);
     function transfer(address to, uint256 value) external returns (bool);
+    function transferFrom(address from, address to, uint256 value) external returns (bool);
 }
 
 contract FamilyVault is ReentrancyGuard {
@@ -185,12 +186,25 @@ contract FamilyVault is ReentrancyGuard {
 
     // ─── Receive quote / native ──────────────────────────────────────────────
 
-    /// @notice Optional accounting hook when ERC20 quote is pushed in (Arc USDC fees).
-    function notifyQuote(uint256 amount) external {
+    /**
+     * @notice Deposit ERC20 quote into the liquid treasury (pull pattern).
+     * @dev Emits `QuoteReceived` only after a successful transferFrom — cannot spoof.
+     *      Direct ERC20 `transfer` into the vault still credits balanceOf (no fake event).
+     *      Native ETH vaults use `receive()` instead.
+     */
+    function depositQuote(uint256 amount) external nonReentrant {
+        require(quoteToken != address(0), "native vault");
+        require(amount > 0, "amount=0");
+        require(
+            IERC20Minimal(quoteToken).transferFrom(msg.sender, address(this), amount),
+            "transferFrom failed"
+        );
         emit QuoteReceived(msg.sender, amount);
     }
 
+    /// @notice Native ETH in — event only fires with real msg.value (cannot spoof).
     receive() external payable {
+        require(msg.value > 0, "no value");
         emit NativeReceived(msg.sender, msg.value);
     }
 
