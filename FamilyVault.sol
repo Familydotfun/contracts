@@ -3,13 +3,13 @@ pragma solidity ^0.8.28;
 
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-/// @title FamilyVault — Family treasury governed by holder vote + multisig
-/// @notice Every outflow (endowment familycoins, liquid ETH/quote, surplus) requires:
-///         1) a holder vote that passes (quorum + majority), then
-///         2) multisig confirmations ≥ threshold, then
-///         3) execute.
-/// @dev Launcher settles endowment once and may update `head` for succession (display /
-///      proposer role only — head cannot move funds alone).
+/// @title FamilyVault — Family treasury: holder vote ≠ spend
+/// @notice Two separate layers:
+///         1) **Authorization vote** (holders) — approve intent to move assets
+///         2) **Multisig transfer** (signers only) — after a vote passes, signers
+///            propose the transfer and co-sign; then execute.
+/// @dev Head is succession/UI only. No solo head spend. Endowment may move only
+///      via this full path (vote → multisig propose → confirm → execute).
 
 interface IERC20Minimal {
     function balanceOf(address account) external view returns (uint256);
@@ -19,86 +19,87 @@ interface IERC20Minimal {
 }
 
 contract FamilyVault is ReentrancyGuard {
-    // ─── Immutable binding ───────────────────────────────────────────────────
     address public immutable familyToken;
-    /// @notice Launcher authorized to settle endowment / set head.
     address public immutable factory;
     address public immutable founder;
-    /// @notice Quote asset (USDC on Arc, address(0) for native ETH vaults).
     address public immutable quoteToken;
 
-    // ─── Endowment accounting ────────────────────────────────────────────────
     bool public endowmentReceived;
-    /// @notice Familycoins settled at graduation (informational + UI).
     uint256 public endowmentTokens;
 
-    // ─── Head (succession / proposer convenience — not sole spender) ─────────
+    /// @notice Succession head (display / product). Cannot move funds alone.
     address public head;
 
-    // ─── Voting params ───────────────────────────────────────────────────────
+    // ─── Voting (authorization only — never moves funds) ───────────────────
     uint256 public constant MIN_VOTING_PERIOD = 1 days;
     uint256 public constant MAX_VOTING_PERIOD = 30 days;
     uint256 public constant BPS = 10_000;
 
-    /// @notice How long votes stay open after propose (default 3 days).
     uint256 public votingPeriod;
-    /// @notice Min (yes+no) as bps of totalSupply to count (default 10%).
     uint256 public quorumBps;
-    /// @notice Min yes as bps of (yes+no) to pass (default 50%).
     uint256 public passBps;
 
-    // ─── Multisig (executes only after vote passes) ──────────────────────────
+    // ─── Multisig (only path that can move funds after a passed vote) ───────
     address[] private _signers;
     mapping(address => bool) public isSigner;
     uint256 public multisigThreshold;
 
-    // ─── Proposals ───────────────────────────────────────────────────────────
-    enum Kind {
-        /// @notice Move native ETH, quote ERC20, or familyToken (incl. endowment).
-        Transfer,
-        /// @notice Replace multisig signers + threshold (also needs vote + old multisig).
+    // ─── Authorization votes (holders) ───────────────────────────────────────
+    enum AuthKind {
+        Transfer, // authorize send of assets
         UpdateMultisig,
-        /// @notice Update votingPeriod / quorumBps / passBps.
         UpdateVotingParams
     }
 
-    struct Proposal {
-        Kind kind;
+    struct AuthProposal {
+        AuthKind kind;
         address proposer;
         address to;
-        /// @notice address(0) = native ETH for Transfer.
-        address token;
+        address token; // address(0) = native ETH for Transfer
         uint256 amount;
         uint64 voteStart;
         uint64 voteEnd;
         uint256 yesVotes;
         uint256 noVotes;
         uint256 supplySnapshot;
-        bool executed;
         bool cancelled;
-        /// @notice Multisig confirmations after vote passes.
-        uint256 confirmCount;
+        /// @notice True once a multisig transfer proposal has been created from this auth.
+        bool spent;
     }
 
-    uint256 public nextProposalId;
-    mapping(uint256 => Proposal) public proposals;
+    uint256 public nextAuthId;
+    mapping(uint256 => AuthProposal) public authorizations;
     mapping(uint256 => mapping(address => bool)) public hasVoted;
-    mapping(uint256 => mapping(address => bool)) public hasConfirmed;
 
-    /// @notice Pending multisig config for UpdateMultisig proposals.
     struct MultisigUpdate {
         address[] signers;
         uint256 threshold;
     }
-    mapping(uint256 => MultisigUpdate) private _multisigUpdates;
+    mapping(uint256 => MultisigUpdate) private _authMultisig;
 
-    /// @notice Pending voting params for UpdateVotingParams proposals.
     struct VotingParamsUpdate {
         uint256 votingPeriod;
         uint256 quorumBps;
         uint256 passBps;
     }
-    mapping(uint256 => VotingParamsUpdate) private _votingUpdates;
+    mapping(uint256 => VotingParamsUpdate) private _authVoting;
+
+    // ─── Multisig execution proposals (signers only; funds move here) ───────
+    struct ExecProposal {
+        uint256 authId;
+        address proposer; // signer who created it
+        address to;
+        address token;
+        uint256 amount;
+        AuthKind kind;
+        uint256 confirmCount;
+        bool executed;
+        bool cancelled;
+    }
+
+    uint256 public nextExecId;
+    mapping(uint256 => ExecProposal) public executions;
+    mapping(uint256 => mapping(address => bool)) public hasConfirmed;
 
     // ─── Events ──────────────────────────────────────────────────────────────
     event EndowmentReceived(uint256 amount);
@@ -106,28 +107,32 @@ contract FamilyVault is ReentrancyGuard {
     event NativeReceived(address indexed from, uint256 amount);
     event HeadUpdated(address indexed oldHead, address indexed newHead);
 
-    event ProposalCreated(
-        uint256 indexed id,
-        Kind kind,
+    event AuthorizationCreated(
+        uint256 indexed authId,
+        AuthKind kind,
         address indexed proposer,
         address to,
         address token,
         uint256 amount,
         uint64 voteEnd
     );
-    event VoteCast(
-        uint256 indexed id,
-        address indexed voter,
-        bool support,
-        uint256 weight
+    event VoteCast(uint256 indexed authId, address indexed voter, bool support, uint256 weight);
+    event AuthorizationCancelled(uint256 indexed authId, address indexed canceller);
+
+    event TransferProposed(
+        uint256 indexed execId,
+        uint256 indexed authId,
+        address indexed proposer,
+        address to,
+        address token,
+        uint256 amount
     );
-    event ProposalCancelled(uint256 indexed id, address indexed canceller);
-    event ExecutionConfirmed(uint256 indexed id, address indexed signer, uint256 confirmCount);
-    event ProposalExecuted(uint256 indexed id, address indexed executor);
+    event ExecutionConfirmed(uint256 indexed execId, address indexed signer, uint256 confirmCount);
+    event ExecutionCancelled(uint256 indexed execId, address indexed canceller);
+    event Executed(uint256 indexed execId, uint256 indexed authId, address indexed executor);
     event MultisigUpdated(address[] signers, uint256 threshold);
     event VotingParamsUpdated(uint256 votingPeriod, uint256 quorumBps, uint256 passBps);
 
-    // ─── Modifiers ───────────────────────────────────────────────────────────
     modifier onlyFactory() {
         require(msg.sender == factory, "only factory");
         _;
@@ -138,10 +143,6 @@ contract FamilyVault is ReentrancyGuard {
         _;
     }
 
-    /// @param _familyToken Familycoin.
-    /// @param _founder Founder (initial head + sole multisig signer).
-    /// @param _quoteToken Quote token (0 = native ETH vault).
-    /// @param _factory Launcher address.
     constructor(
         address _familyToken,
         address _founder,
@@ -158,8 +159,8 @@ contract FamilyVault is ReentrancyGuard {
         head = _founder;
 
         votingPeriod = 3 days;
-        quorumBps = 1000; // 10% of supply must vote
-        passBps = 5000; // 50% of cast votes yes
+        quorumBps = 1000;
+        passBps = 5000;
 
         _signers.push(_founder);
         isSigner[_founder] = true;
@@ -171,14 +172,12 @@ contract FamilyVault is ReentrancyGuard {
     function receiveEndowment(uint256 amount) external onlyFactory {
         require(!endowmentReceived, "already received");
         require(amount > 0, "amount=0");
-        uint256 bal = IERC20Minimal(familyToken).balanceOf(address(this));
-        require(bal >= amount, "balance low");
+        require(IERC20Minimal(familyToken).balanceOf(address(this)) >= amount, "balance low");
         endowmentReceived = true;
         endowmentTokens = amount;
         emit EndowmentReceived(amount);
     }
 
-    /// @notice Succession updates head (proposer convenience / UI). Not sole fund control.
     function setHead(address newHead) external onlyFactory {
         require(newHead != address(0), "head=0");
         address old = head;
@@ -209,11 +208,11 @@ contract FamilyVault is ReentrancyGuard {
         return _signers;
     }
 
-    function getProposal(uint256 id)
+    function getAuthorization(uint256 authId)
         external
         view
         returns (
-            Kind kind,
+            AuthKind kind,
             address proposer,
             address to,
             address token,
@@ -223,31 +222,57 @@ contract FamilyVault is ReentrancyGuard {
             uint256 yesVotes,
             uint256 noVotes,
             uint256 supplySnapshot,
+            bool cancelled,
+            bool spent,
+            bool votePassed,
+            bool votingOpen
+        )
+    {
+        AuthProposal storage a = authorizations[authId];
+        kind = a.kind;
+        proposer = a.proposer;
+        to = a.to;
+        token = a.token;
+        amount = a.amount;
+        voteStart = a.voteStart;
+        voteEnd = a.voteEnd;
+        yesVotes = a.yesVotes;
+        noVotes = a.noVotes;
+        supplySnapshot = a.supplySnapshot;
+        cancelled = a.cancelled;
+        spent = a.spent;
+        votePassed = _authPassed(a);
+        votingOpen = !a.cancelled && block.timestamp <= a.voteEnd && a.voteEnd != 0;
+    }
+
+    function getExecution(uint256 execId)
+        external
+        view
+        returns (
+            uint256 authId,
+            address proposer,
+            address to,
+            address token,
+            uint256 amount,
+            AuthKind kind,
+            uint256 confirmCount,
             bool executed,
             bool cancelled,
-            uint256 confirmCount,
-            bool votePassed,
             bool readyToExecute
         )
     {
-        Proposal storage p = proposals[id];
-        kind = p.kind;
-        proposer = p.proposer;
-        to = p.to;
-        token = p.token;
-        amount = p.amount;
-        voteStart = p.voteStart;
-        voteEnd = p.voteEnd;
-        yesVotes = p.yesVotes;
-        noVotes = p.noVotes;
-        supplySnapshot = p.supplySnapshot;
-        executed = p.executed;
-        cancelled = p.cancelled;
-        confirmCount = p.confirmCount;
-        votePassed = _votePassed(p);
-        readyToExecute = votePassed && !p.executed && !p.cancelled
-            && p.confirmCount >= multisigThreshold
-            && block.timestamp > p.voteEnd;
+        ExecProposal storage e = executions[execId];
+        authId = e.authId;
+        proposer = e.proposer;
+        to = e.to;
+        token = e.token;
+        amount = e.amount;
+        kind = e.kind;
+        confirmCount = e.confirmCount;
+        executed = e.executed;
+        cancelled = e.cancelled;
+        readyToExecute = !e.executed && !e.cancelled && e.confirmCount >= multisigThreshold
+            && e.proposer != address(0);
     }
 
     // ─── Receive ─────────────────────────────────────────────────────────────
@@ -267,182 +292,291 @@ contract FamilyVault is ReentrancyGuard {
         emit NativeReceived(msg.sender, msg.value);
     }
 
-    // ─── 1) Propose ──────────────────────────────────────────────────────────
+    // ═════════════════════════════════════════════════════════════════════════
+    // LAYER 1 — Holder authorization vote (never moves funds)
+    // ═════════════════════════════════════════════════════════════════════════
 
-    /// @notice Any familycoin holder may propose moving vault assets (incl. endowment).
-    /// @param token address(0) = native ETH; familyToken or quoteToken for ERC20.
-    function proposeTransfer(address to, address token, uint256 amount)
+    /// @notice Any holder proposes an authorization to move funds (vote only).
+    function proposeAuthorization(address to, address token, uint256 amount)
         external
-        returns (uint256 id)
+        returns (uint256 authId)
     {
         require(_isHolder(msg.sender), "holders only");
         require(to != address(0), "to=0");
         require(amount > 0, "amount=0");
         _validateTransferAsset(token, amount);
 
-        id = _createBaseProposal(Kind.Transfer, to, token, amount);
-        emit ProposalCreated(
-            id, Kind.Transfer, msg.sender, to, token, amount, proposals[id].voteEnd
+        authId = _newAuth(AuthKind.Transfer, to, token, amount);
+        emit AuthorizationCreated(
+            authId, AuthKind.Transfer, msg.sender, to, token, amount, authorizations[authId].voteEnd
         );
     }
 
-    /// @notice Propose replacing the execution multisig (still needs vote + current multisig).
-    function proposeMultisigUpdate(address[] calldata newSigners, uint256 newThreshold)
+    /// @notice Holder vote to authorize a new multisig set.
+    function proposeMultisigAuthorization(address[] calldata newSigners, uint256 newThreshold)
         external
-        returns (uint256 id)
+        returns (uint256 authId)
     {
         require(_isHolder(msg.sender), "holders only");
         _validateMultisig(newSigners, newThreshold);
 
-        id = _createBaseProposal(Kind.UpdateMultisig, address(0), address(0), 0);
-        MultisigUpdate storage u = _multisigUpdates[id];
+        authId = _newAuth(AuthKind.UpdateMultisig, address(0), address(0), 0);
+        MultisigUpdate storage u = _authMultisig[authId];
         for (uint256 i = 0; i < newSigners.length; i++) {
             u.signers.push(newSigners[i]);
         }
         u.threshold = newThreshold;
 
-        emit ProposalCreated(
-            id, Kind.UpdateMultisig, msg.sender, address(0), address(0), 0, proposals[id].voteEnd
+        emit AuthorizationCreated(
+            authId,
+            AuthKind.UpdateMultisig,
+            msg.sender,
+            address(0),
+            address(0),
+            0,
+            authorizations[authId].voteEnd
         );
     }
 
-    /// @notice Propose new voting parameters.
-    function proposeVotingParams(
+    function proposeVotingParamsAuthorization(
         uint256 newVotingPeriod,
         uint256 newQuorumBps,
         uint256 newPassBps
-    ) external returns (uint256 id) {
+    ) external returns (uint256 authId) {
         require(_isHolder(msg.sender), "holders only");
         _validateVotingParams(newVotingPeriod, newQuorumBps, newPassBps);
 
-        id = _createBaseProposal(Kind.UpdateVotingParams, address(0), address(0), 0);
-        _votingUpdates[id] = VotingParamsUpdate({
+        authId = _newAuth(AuthKind.UpdateVotingParams, address(0), address(0), 0);
+        _authVoting[authId] = VotingParamsUpdate({
             votingPeriod: newVotingPeriod,
             quorumBps: newQuorumBps,
             passBps: newPassBps
         });
 
-        emit ProposalCreated(
-            id,
-            Kind.UpdateVotingParams,
+        emit AuthorizationCreated(
+            authId,
+            AuthKind.UpdateVotingParams,
             msg.sender,
             address(0),
             address(0),
             0,
-            proposals[id].voteEnd
+            authorizations[authId].voteEnd
         );
     }
 
-    function _createBaseProposal(
-        Kind kind,
-        address to,
-        address token,
-        uint256 amount
-    ) internal returns (uint256 id) {
+    function _newAuth(AuthKind kind, address to, address token, uint256 amount)
+        internal
+        returns (uint256 authId)
+    {
         uint256 supply = IERC20Minimal(familyToken).totalSupply();
         require(supply > 0, "no supply");
-
-        id = nextProposalId++;
+        authId = nextAuthId++;
         uint64 start = uint64(block.timestamp);
-        uint64 end = uint64(block.timestamp + votingPeriod);
-
-        proposals[id] = Proposal({
+        authorizations[authId] = AuthProposal({
             kind: kind,
             proposer: msg.sender,
             to: to,
             token: token,
             amount: amount,
             voteStart: start,
-            voteEnd: end,
+            voteEnd: uint64(block.timestamp + votingPeriod),
             yesVotes: 0,
             noVotes: 0,
             supplySnapshot: supply,
-            executed: false,
             cancelled: false,
-            confirmCount: 0
+            spent: false
         });
     }
 
-    // ─── 2) Vote ─────────────────────────────────────────────────────────────
-
-    /// @notice Cast vote weighted by current familyToken balance (one vote per address).
-    function vote(uint256 id, bool support) external {
-        Proposal storage p = proposals[id];
-        require(p.proposer != address(0) || p.voteEnd != 0, "unknown");
-        require(!p.cancelled && !p.executed, "closed");
-        require(block.timestamp <= p.voteEnd, "voting ended");
-        require(!hasVoted[id][msg.sender], "already voted");
+    function vote(uint256 authId, bool support) external {
+        AuthProposal storage a = authorizations[authId];
+        require(a.voteEnd != 0, "unknown");
+        require(!a.cancelled && !a.spent, "closed");
+        require(block.timestamp <= a.voteEnd, "voting ended");
+        require(!hasVoted[authId][msg.sender], "already voted");
 
         uint256 weight = IERC20Minimal(familyToken).balanceOf(msg.sender);
         require(weight > 0, "no balance");
 
-        hasVoted[id][msg.sender] = true;
-        if (support) p.yesVotes += weight;
-        else p.noVotes += weight;
-
-        emit VoteCast(id, msg.sender, support, weight);
+        hasVoted[authId][msg.sender] = true;
+        if (support) a.yesVotes += weight;
+        else a.noVotes += weight;
+        emit VoteCast(authId, msg.sender, support, weight);
     }
 
-    /// @notice Proposer may cancel before any votes are cast.
-    function cancelProposal(uint256 id) external {
-        Proposal storage p = proposals[id];
-        require(msg.sender == p.proposer, "not proposer");
-        require(!p.executed && !p.cancelled, "closed");
-        require(p.yesVotes == 0 && p.noVotes == 0, "votes cast");
-        p.cancelled = true;
-        emit ProposalCancelled(id, msg.sender);
+    function cancelAuthorization(uint256 authId) external {
+        AuthProposal storage a = authorizations[authId];
+        require(msg.sender == a.proposer, "not proposer");
+        require(!a.spent && !a.cancelled, "closed");
+        require(a.yesVotes == 0 && a.noVotes == 0, "votes cast");
+        a.cancelled = true;
+        emit AuthorizationCancelled(authId, msg.sender);
     }
 
-    // ─── 3) Multisig confirm (after vote passes) ─────────────────────────────
+    // ═════════════════════════════════════════════════════════════════════════
+    // LAYER 2 — Multisig transfer (only after vote passes; only signers)
+    // ═════════════════════════════════════════════════════════════════════════
 
-    /// @notice Multisig signer confirms execution of a *passed* proposal.
-    function confirmExecution(uint256 id) external onlySigner {
-        Proposal storage p = proposals[id];
-        require(!p.executed && !p.cancelled, "closed");
-        require(block.timestamp > p.voteEnd, "voting open");
-        require(_votePassed(p), "vote not passed");
-        require(!hasConfirmed[id][msg.sender], "already confirmed");
+    /**
+     * @notice Multisig signer creates a transfer proposal from a **passed** authorization.
+     * @dev Holders cannot call this. Does not move funds until confirm threshold + execute.
+     */
+    function proposeTransfer(uint256 authId) external onlySigner returns (uint256 execId) {
+        AuthProposal storage a = authorizations[authId];
+        require(a.voteEnd != 0, "unknown auth");
+        require(!a.cancelled && !a.spent, "auth closed");
+        require(block.timestamp > a.voteEnd, "voting open");
+        require(_authPassed(a), "vote not passed");
+        require(a.kind == AuthKind.Transfer, "not transfer auth");
 
-        hasConfirmed[id][msg.sender] = true;
-        p.confirmCount += 1;
-        emit ExecutionConfirmed(id, msg.sender, p.confirmCount);
+        // Re-check balances still available
+        _validateTransferAsset(a.token, a.amount);
+
+        a.spent = true;
+        execId = nextExecId++;
+        executions[execId] = ExecProposal({
+            authId: authId,
+            proposer: msg.sender,
+            to: a.to,
+            token: a.token,
+            amount: a.amount,
+            kind: AuthKind.Transfer,
+            confirmCount: 0,
+            executed: false,
+            cancelled: false
+        });
+
+        // Proposer auto-confirms
+        hasConfirmed[execId][msg.sender] = true;
+        executions[execId].confirmCount = 1;
+
+        emit TransferProposed(execId, authId, msg.sender, a.to, a.token, a.amount);
+        emit ExecutionConfirmed(execId, msg.sender, 1);
     }
 
-    // ─── 4) Execute ──────────────────────────────────────────────────────────
+    /// @notice Multisig path for updating signers after a passed multisig auth vote.
+    function proposeMultisigExecution(uint256 authId)
+        external
+        onlySigner
+        returns (uint256 execId)
+    {
+        AuthProposal storage a = authorizations[authId];
+        require(a.voteEnd != 0, "unknown auth");
+        require(!a.cancelled && !a.spent, "auth closed");
+        require(block.timestamp > a.voteEnd, "voting open");
+        require(_authPassed(a), "vote not passed");
+        require(a.kind == AuthKind.UpdateMultisig, "not multisig auth");
 
-    /// @notice Execute after vote passed and multisig threshold met.
-    function execute(uint256 id) external nonReentrant {
-        Proposal storage p = proposals[id];
-        require(!p.executed && !p.cancelled, "closed");
-        require(block.timestamp > p.voteEnd, "voting open");
-        require(_votePassed(p), "vote not passed");
-        require(p.confirmCount >= multisigThreshold, "need multisig");
+        a.spent = true;
+        execId = nextExecId++;
+        executions[execId] = ExecProposal({
+            authId: authId,
+            proposer: msg.sender,
+            to: address(0),
+            token: address(0),
+            amount: 0,
+            kind: AuthKind.UpdateMultisig,
+            confirmCount: 0,
+            executed: false,
+            cancelled: false
+        });
+        hasConfirmed[execId][msg.sender] = true;
+        executions[execId].confirmCount = 1;
+        emit TransferProposed(execId, authId, msg.sender, address(0), address(0), 0);
+        emit ExecutionConfirmed(execId, msg.sender, 1);
+    }
 
-        p.executed = true;
+    function proposeVotingParamsExecution(uint256 authId)
+        external
+        onlySigner
+        returns (uint256 execId)
+    {
+        AuthProposal storage a = authorizations[authId];
+        require(a.voteEnd != 0, "unknown auth");
+        require(!a.cancelled && !a.spent, "auth closed");
+        require(block.timestamp > a.voteEnd, "voting open");
+        require(_authPassed(a), "vote not passed");
+        require(a.kind == AuthKind.UpdateVotingParams, "not params auth");
 
-        if (p.kind == Kind.Transfer) {
-            _executeTransfer(p);
-        } else if (p.kind == Kind.UpdateMultisig) {
-            _executeMultisigUpdate(id);
-        } else if (p.kind == Kind.UpdateVotingParams) {
-            _executeVotingParamsUpdate(id);
+        a.spent = true;
+        execId = nextExecId++;
+        executions[execId] = ExecProposal({
+            authId: authId,
+            proposer: msg.sender,
+            to: address(0),
+            token: address(0),
+            amount: 0,
+            kind: AuthKind.UpdateVotingParams,
+            confirmCount: 0,
+            executed: false,
+            cancelled: false
+        });
+        hasConfirmed[execId][msg.sender] = true;
+        executions[execId].confirmCount = 1;
+        emit TransferProposed(execId, authId, msg.sender, address(0), address(0), 0);
+        emit ExecutionConfirmed(execId, msg.sender, 1);
+    }
+
+    /// @notice Additional multisig signatures on an execution proposal.
+    function confirmExecution(uint256 execId) external onlySigner {
+        ExecProposal storage e = executions[execId];
+        require(e.proposer != address(0), "unknown");
+        require(!e.executed && !e.cancelled, "closed");
+        require(!hasConfirmed[execId][msg.sender], "already confirmed");
+
+        hasConfirmed[execId][msg.sender] = true;
+        e.confirmCount += 1;
+        emit ExecutionConfirmed(execId, msg.sender, e.confirmCount);
+    }
+
+    /// @notice Signer cancels a pending (not yet executed) multisig transfer.
+    function cancelExecution(uint256 execId) external onlySigner {
+        ExecProposal storage e = executions[execId];
+        require(e.proposer != address(0), "unknown");
+        require(!e.executed && !e.cancelled, "closed");
+        e.cancelled = true;
+        // Free the auth so another transfer can be proposed from same vote? 
+        // Safer: leave spent=true so one auth = one exec attempt. If cancelled, need new vote.
+        emit ExecutionCancelled(execId, msg.sender);
+    }
+
+    /// @notice Execute when multisig threshold is met. Moves funds / applies config.
+    function execute(uint256 execId) external nonReentrant {
+        ExecProposal storage e = executions[execId];
+        require(e.proposer != address(0), "unknown");
+        require(!e.executed && !e.cancelled, "closed");
+        require(e.confirmCount >= multisigThreshold, "need multisig");
+
+        e.executed = true;
+
+        if (e.kind == AuthKind.Transfer) {
+            _validateTransferAsset(e.token, e.amount);
+            if (e.token == address(0)) {
+                (bool ok, ) = e.to.call{value: e.amount}("");
+                require(ok, "eth send failed");
+            } else {
+                require(IERC20Minimal(e.token).transfer(e.to, e.amount), "erc20 send");
+            }
+        } else if (e.kind == AuthKind.UpdateMultisig) {
+            _executeMultisigUpdate(e.authId);
+        } else if (e.kind == AuthKind.UpdateVotingParams) {
+            _executeVotingParamsUpdate(e.authId);
         } else {
             revert("bad kind");
         }
 
-        emit ProposalExecuted(id, msg.sender);
+        emit Executed(execId, e.authId, msg.sender);
     }
 
-    // ─── Internal: vote result ───────────────────────────────────────────────
+    // ─── Internal ────────────────────────────────────────────────────────────
 
-    function _votePassed(Proposal storage p) internal view returns (bool) {
-        if (p.voteEnd == 0) return false;
-        uint256 cast = p.yesVotes + p.noVotes;
+    function _authPassed(AuthProposal storage a) internal view returns (bool) {
+        if (a.voteEnd == 0 || a.cancelled) return false;
+        if (block.timestamp <= a.voteEnd) return false;
+        uint256 cast = a.yesVotes + a.noVotes;
         if (cast == 0) return false;
-        // Quorum: cast / supplySnapshot
-        if (cast * BPS < p.supplySnapshot * quorumBps) return false;
-        // Majority of cast votes
-        if (p.yesVotes * BPS < cast * passBps) return false;
+        if (cast * BPS < a.supplySnapshot * quorumBps) return false;
+        if (a.yesVotes * BPS < cast * passBps) return false;
         return true;
     }
 
@@ -470,16 +604,6 @@ contract FamilyVault is ReentrancyGuard {
         }
     }
 
-    function _executeTransfer(Proposal storage p) internal {
-        _validateTransferAsset(p.token, p.amount);
-        if (p.token == address(0)) {
-            (bool ok, ) = p.to.call{value: p.amount}("");
-            require(ok, "eth send failed");
-        } else {
-            require(IERC20Minimal(p.token).transfer(p.to, p.amount), "erc20 send");
-        }
-    }
-
     function _validateMultisig(address[] calldata signers, uint256 threshold) internal pure {
         require(signers.length > 0, "no signers");
         require(threshold > 0 && threshold <= signers.length, "bad threshold");
@@ -491,20 +615,16 @@ contract FamilyVault is ReentrancyGuard {
         }
     }
 
-    function _executeMultisigUpdate(uint256 id) internal {
-        MultisigUpdate storage u = _multisigUpdates[id];
+    function _executeMultisigUpdate(uint256 authId) internal {
+        MultisigUpdate storage u = _authMultisig[authId];
         require(u.signers.length > 0, "no update");
-
-        // Clear old
         for (uint256 i = 0; i < _signers.length; i++) {
             isSigner[_signers[i]] = false;
         }
         delete _signers;
-
         for (uint256 i = 0; i < u.signers.length; i++) {
             address s = u.signers[i];
-            require(s != address(0), "signer=0");
-            require(!isSigner[s], "dup");
+            require(s != address(0) && !isSigner[s], "bad signer");
             isSigner[s] = true;
             _signers.push(s);
         }
@@ -525,8 +645,8 @@ contract FamilyVault is ReentrancyGuard {
         require(newPassBps > 0 && newPassBps <= BPS, "pass bounds");
     }
 
-    function _executeVotingParamsUpdate(uint256 id) internal {
-        VotingParamsUpdate storage u = _votingUpdates[id];
+    function _executeVotingParamsUpdate(uint256 authId) internal {
+        VotingParamsUpdate storage u = _authVoting[authId];
         _validateVotingParams(u.votingPeriod, u.quorumBps, u.passBps);
         votingPeriod = u.votingPeriod;
         quorumBps = u.quorumBps;
