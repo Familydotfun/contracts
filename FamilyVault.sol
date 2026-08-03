@@ -30,6 +30,9 @@ contract FamilyVault is ReentrancyGuard {
     /// @notice Succession head (display / product). Cannot move funds alone.
     address public head;
 
+    /// @notice One-time post-launch setup of real multisig (e.g. 2-of-3) before any governance.
+    bool public multisigBootstrapped;
+
     // ─── Voting (authorization only — never moves funds) ───────────────────
     uint256 public constant MIN_VOTING_PERIOD = 1 days;
     uint256 public constant MAX_VOTING_PERIOD = 30 days;
@@ -131,6 +134,7 @@ contract FamilyVault is ReentrancyGuard {
     event ExecutionCancelled(uint256 indexed execId, address indexed canceller);
     event Executed(uint256 indexed execId, uint256 indexed authId, address indexed executor);
     event MultisigUpdated(address[] signers, uint256 threshold);
+    event MultisigBootstrapped(address[] signers, uint256 threshold);
     event VotingParamsUpdated(uint256 votingPeriod, uint256 quorumBps, uint256 passBps);
 
     modifier onlyFactory() {
@@ -183,6 +187,41 @@ contract FamilyVault is ReentrancyGuard {
         address old = head;
         head = newHead;
         emit HeadUpdated(old, newHead);
+    }
+
+    /**
+     * @notice One-time: replace default founder 1-of-1 with a real multisig (e.g. 2-of-3).
+     * @dev Only founder/head, only before any authorization or execution proposals,
+     *      and only while still on bootstrap 1-of-1 founder setup.
+     *      Used by launch UI right after vault deploy without redeploying the launcher.
+     */
+    function bootstrapMultisig(address[] calldata newSigners, uint256 newThreshold)
+        external
+    {
+        require(msg.sender == founder || msg.sender == head, "only founder/head");
+        require(!multisigBootstrapped, "already bootstrapped");
+        require(nextAuthId == 0 && nextExecId == 0, "gov already started");
+        require(
+            _signers.length == 1 && _signers[0] == founder && multisigThreshold == 1,
+            "not bootstrap state"
+        );
+        _validateMultisig(newSigners, newThreshold);
+
+        for (uint256 i = 0; i < _signers.length; i++) {
+            isSigner[_signers[i]] = false;
+        }
+        delete _signers;
+
+        for (uint256 i = 0; i < newSigners.length; i++) {
+            address s = newSigners[i];
+            require(!isSigner[s], "dup");
+            isSigner[s] = true;
+            _signers.push(s);
+        }
+        multisigThreshold = newThreshold;
+        multisigBootstrapped = true;
+        emit MultisigBootstrapped(_signers, newThreshold);
+        emit MultisigUpdated(_signers, newThreshold);
     }
 
     // ─── Views ───────────────────────────────────────────────────────────────
