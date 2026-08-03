@@ -11,6 +11,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 
 interface IFamilyVault {
     function receiveEndowment(uint256 amount) external;
+    function setHead(address newHead) external;
 }
 
 interface IFamilyVaultFactory {
@@ -550,6 +551,11 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
         // Keep DEX fee split in sync when position is locked
         if (lpLocker != address(0) && tokens[token].liquidityMigrated) {
             try IFamilyLpLocker(lpLocker).updateFeeRecipient(token, newHead) {} catch {}
+        }
+        // Keep vault treasury head in sync
+        address vault = tokens[token].familyVault;
+        if (vault != address(0)) {
+            try IFamilyVault(vault).setHead(newHead) {} catch {}
         }
     }
 

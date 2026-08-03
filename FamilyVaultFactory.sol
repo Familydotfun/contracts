@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {FamilyVault} from "./FamilyVault.sol";
 
 /**
@@ -9,8 +10,9 @@ import {FamilyVault} from "./FamilyVault.sol";
  * @notice Deploys FamilyVault instances for authorized launcher factories.
  * @dev Swap this module to change vault implementation without redeploying launchers.
  *      Vaults still bind `factory` to the launcher so only the launcher can settle endowment.
+ *      Ownable2Step reduces accidental ownership transfer to a wrong address.
  */
-contract FamilyVaultFactory is Ownable {
+contract FamilyVaultFactory is Ownable2Step {
     mapping(address => bool) public authorizedLaunchers;
 
     event LauncherAuthUpdated(address indexed launcher, bool allowed);

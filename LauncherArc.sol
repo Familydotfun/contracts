@@ -12,6 +12,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 
 interface IFamilyVault {
     function receiveEndowment(uint256 amount) external;
+    function setHead(address newHead) external;
 }
 
 interface IFamilyVaultFactory {
@@ -475,6 +476,10 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
         tokens[token].feeRecipient = newHead;
         if (lpLocker != address(0) && tokens[token].liquidityMigrated) {
             try IFamilyLpLocker(lpLocker).updateFeeRecipient(token, newHead) {} catch {}
+        }
+        address vault = tokens[token].familyVault;
+        if (vault != address(0)) {
+            try IFamilyVault(vault).setHead(newHead) {} catch {}
         }
     }
 

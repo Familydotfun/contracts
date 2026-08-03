@@ -33,6 +33,8 @@ interface IFamilySuccessionFees {
 
 /// @title FamilyLpLocker — holds Uniswap V3 position NFTs for 10 years and splits fees
 /// @notice DEX fees: 40% Family Vault / 30% protocol / 30% creator (head).
+/// @dev Collect only splits the delta from this collect — never the full locker balance
+///      (avoids cross-family WETH contamination when many positions share a token).
 contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
     uint256 public constant LOCK_DURATION = 3650 days; // ~10 years
     uint256 public constant VAULT_FEE_SHARE_BPS = 4000;
@@ -40,6 +42,8 @@ contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
     uint256 public constant CREATOR_FEE_SHARE_BPS = 3000;
     uint256 public constant BPS_DENOMINATOR = 10000;
     uint128 public constant MAX_UINT128 = type(uint128).max;
+    /// @notice Delay before owner can withdraw an unlocked LP NFT (ops safety).
+    uint256 public constant WITHDRAW_DELAY = 7 days;
 
     struct PositionRecord {
         uint256 tokenId;
@@ -61,6 +65,14 @@ contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
     /// @notice Only registered factories may lock positions
     mapping(address => bool) public isFactory;
 
+    /// @notice Pending LP NFT withdraw (two-step, after unlock).
+    struct PendingWithdraw {
+        address to;
+        uint64 eta;
+        bool set;
+    }
+    mapping(address => PendingWithdraw) public pendingWithdraw;
+
     event FactoryUpdated(address indexed factory, bool allowed);
     event PositionLocked(
         address indexed familyToken,
@@ -80,6 +92,12 @@ contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
         uint256 creator0,
         uint256 creator1
     );
+    event PositionWithdrawProposed(
+        address indexed familyToken,
+        address indexed to,
+        uint64 eta
+    );
+    event PositionWithdrawCancelled(address indexed familyToken);
     event PositionWithdrawn(address indexed familyToken, uint256 tokenId, address to);
     event ProtocolFeeRecipientUpdated(address indexed recipient);
     event SuccessionModuleUpdated(address indexed module);
@@ -97,6 +115,7 @@ contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
     }
 
     function setFactory(address factory, bool allowed) external onlyOwner {
+        require(factory != address(0), "zero factory");
         isFactory[factory] = allowed;
         emit FactoryUpdated(factory, allowed);
     }
@@ -152,6 +171,7 @@ contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
     }
 
     /// @notice Collect Uniswap fees and split 40% vault / 30% protocol / 30% creator.
+    /// @dev Splits only the balance *delta* from this collect — not the entire locker balance.
     function collectFees(address familyToken) external nonReentrant returns (uint256 a0, uint256 a1) {
         PositionRecord storage p = positions[familyToken];
         require(p.active, "no pos");
@@ -159,8 +179,11 @@ contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
             require(!IFamilySuccessionFees(successionModule).feesFrozen(familyToken), "fees frozen");
         }
 
+        uint256 before0 = IERC20Locker(p.token0).balanceOf(address(this));
+        uint256 before1 = IERC20Locker(p.token1).balanceOf(address(this));
+
         // Collect to this contract first
-        (a0, a1) = positionManager.collect(
+        (uint256 c0, uint256 c1) = positionManager.collect(
             INonfungiblePositionManagerMinimal.CollectParams({
                 tokenId: p.tokenId,
                 recipient: address(this),
@@ -169,23 +192,24 @@ contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
             })
         );
 
-        // Also account for any balance left here (mock path may transfer directly)
-        uint256 bal0 = IERC20Locker(p.token0).balanceOf(address(this));
-        uint256 bal1 = IERC20Locker(p.token1).balanceOf(address(this));
-        if (bal0 > a0) a0 = bal0;
-        if (bal1 > a1) a1 = bal1;
+        uint256 after0 = IERC20Locker(p.token0).balanceOf(address(this));
+        uint256 after1 = IERC20Locker(p.token1).balanceOf(address(this));
 
-        (uint256 v0, uint256 pr0, uint256 c0) = _split(a0, p.familyVault);
-        (uint256 v1, uint256 pr1, uint256 c1) = _split(a1, p.familyVault);
+        // Prefer measured delta (correct multi-family); fall back to collect returns for mocks
+        a0 = after0 > before0 ? after0 - before0 : c0;
+        a1 = after1 > before1 ? after1 - before1 : c1;
+
+        (uint256 v0, uint256 pr0, uint256 cr0) = _split(a0, p.familyVault);
+        (uint256 v1, uint256 pr1, uint256 cr1) = _split(a1, p.familyVault);
 
         _pay(p.token0, p.familyVault, v0);
         _pay(p.token0, protocolFeeRecipient, pr0);
-        _pay(p.token0, p.feeRecipient, c0);
+        _pay(p.token0, p.feeRecipient, cr0);
         _pay(p.token1, p.familyVault, v1);
         _pay(p.token1, protocolFeeRecipient, pr1);
-        _pay(p.token1, p.feeRecipient, c1);
+        _pay(p.token1, p.feeRecipient, cr1);
 
-        emit DexFeesCollected(familyToken, a0, a1, v0, v1, pr0, pr1, c0, c1);
+        emit DexFeesCollected(familyToken, a0, a1, v0, v1, pr0, pr1, cr0, cr1);
     }
 
     function _split(uint256 amount, address vault)
@@ -208,15 +232,44 @@ contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
         require(IERC20Locker(token).transfer(to, amount), "pay");
     }
 
-    /// @notice After lock expires, owner may withdraw the NFT (default: leave locked & keep collecting).
-    function withdrawPosition(address familyToken, address to) external onlyOwner {
+    // ─── Locked LP withdraw (two-step, restricted recipients) ────────────────
+
+    /**
+     * @notice After lock expires, owner proposes withdrawing the LP NFT.
+     * @dev Recipient must be the family vault or the current head — not an arbitrary EOA rug.
+     *      Execute after WITHDRAW_DELAY.
+     */
+    function proposeWithdrawPosition(address familyToken, address to) external onlyOwner {
         PositionRecord storage p = positions[familyToken];
         require(p.active, "no pos");
         require(block.timestamp >= p.unlockTime, "locked");
         require(to != address(0), "to=0");
+        require(to == p.familyVault || to == p.feeRecipient, "to vault or head only");
+
+        uint64 eta = uint64(block.timestamp + WITHDRAW_DELAY);
+        pendingWithdraw[familyToken] = PendingWithdraw({to: to, eta: eta, set: true});
+        emit PositionWithdrawProposed(familyToken, to, eta);
+    }
+
+    function cancelWithdrawPosition(address familyToken) external onlyOwner {
+        require(pendingWithdraw[familyToken].set, "none");
+        delete pendingWithdraw[familyToken];
+        emit PositionWithdrawCancelled(familyToken);
+    }
+
+    /// @notice Complete withdraw after delay (NFT → vault or head only).
+    function executeWithdrawPosition(address familyToken) external onlyOwner nonReentrant {
+        PositionRecord storage p = positions[familyToken];
+        require(p.active, "no pos");
+        PendingWithdraw memory w = pendingWithdraw[familyToken];
+        require(w.set, "none pending");
+        require(block.timestamp >= w.eta, "too early");
+        require(w.to == p.familyVault || w.to == p.feeRecipient, "to vault or head only");
+
+        delete pendingWithdraw[familyToken];
         p.active = false;
-        positionManager.transferFrom(address(this), to, p.tokenId);
-        emit PositionWithdrawn(familyToken, p.tokenId, to);
+        positionManager.transferFrom(address(this), w.to, p.tokenId);
+        emit PositionWithdrawn(familyToken, p.tokenId, w.to);
     }
 
     function lpUnlockTime(address familyToken) external view returns (uint64) {
