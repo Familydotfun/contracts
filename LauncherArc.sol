@@ -298,14 +298,25 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
     }
 
     /// @dev Split fee: creator share → vault (if feesToVault) or accrues for head claim; rest → platform.
+    ///      During succession, creator share always goes to Family Vault (not frozen, not head claim).
     function _distributeFee(address token, uint256 fee) internal {
         if (fee == 0) return;
         uint256 creatorShare = (fee * CREATOR_FEE_SHARE_BPS) / BPS_DENOMINATOR;
         uint256 platformShare = fee - creatorShare;
         TokenInfo storage info = tokens[token];
         if (creatorShare > 0) {
-            if (info.feesToVault && info.familyVault != address(0)) {
-                bool sent = IERC20(USDC).transfer(info.familyVault, creatorShare);
+            bool inSuccession = feesFrozen(token);
+            address vault = info.familyVault;
+            if (inSuccession && vault != address(0)) {
+                uint256 pending = creatorFees[token];
+                if (pending > 0) {
+                    creatorFees[token] = 0;
+                    creatorShare += pending;
+                }
+                bool sent = IERC20(USDC).transfer(vault, creatorShare);
+                require(sent, "vault fee transfer failed");
+            } else if (info.feesToVault && vault != address(0)) {
+                bool sent = IERC20(USDC).transfer(vault, creatorShare);
                 require(sent, "vault fee transfer failed");
             } else {
                 creatorFees[token] += creatorShare;
@@ -754,11 +765,12 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
         emit ClaimedFee(feeAmount);
     }
 
-    /// @notice Current head claims accrued creator share. Frozen during succession.
+    /// @notice Current head claims accrued creator share.
+    /// @dev Blocked while succession is open — creator share routes to Family Vault instead.
     function claimCreatorFees(address _token) external nonReentrant {
         TokenInfo storage info = tokens[_token];
         require(info.tokenAddress != address(0), "Invalid token");
-        require(!feesFrozen(_token), "fees frozen");
+        require(!feesFrozen(_token), "in succession: fees to vault");
         address recipient = info.feeRecipient;
         require(msg.sender == recipient, "not head");
 
@@ -773,5 +785,20 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
         bool sent = IERC20(USDC).transfer(recipient, amount);
         require(sent, "USDC transfer failed");
         emit ClaimedCreatorFee(_token, recipient, amount);
+    }
+
+    /// @notice Flush pending personal creator fees into Family Vault while succession is open.
+    function flushCreatorFeesToVault(address _token) external nonReentrant {
+        require(feesFrozen(_token), "not in succession");
+        TokenInfo storage info = tokens[_token];
+        require(info.tokenAddress != address(0), "Invalid token");
+        address vault = info.familyVault;
+        require(vault != address(0), "no vault");
+        uint256 amount = creatorFees[_token];
+        require(amount > 0, "no fees");
+        creatorFees[_token] = 0;
+        bool sent = IERC20(USDC).transfer(vault, amount);
+        require(sent, "USDC transfer failed");
+        emit ClaimedCreatorFee(_token, vault, amount);
     }
 }

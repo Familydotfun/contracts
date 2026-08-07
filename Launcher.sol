@@ -386,8 +386,19 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
         uint256 platformShare = fee - creatorShare;
         TokenInfo storage info = tokens[token];
         if (creatorShare > 0) {
-            if (info.feesToVault && info.familyVault != address(0)) {
-                _safeTransferETH(info.familyVault, creatorShare);
+            // During succession: creator share goes to Family Vault (not frozen / not head claim).
+            // Also flush any pending personal accrual into the vault.
+            bool inSuccession = feesFrozen(token);
+            address vault = info.familyVault;
+            if (inSuccession && vault != address(0)) {
+                uint256 pending = creatorFees[token];
+                if (pending > 0) {
+                    creatorFees[token] = 0;
+                    creatorShare += pending;
+                }
+                _safeTransferETH(vault, creatorShare);
+            } else if (info.feesToVault && vault != address(0)) {
+                _safeTransferETH(vault, creatorShare);
             } else {
                 creatorFees[token] += creatorShare;
             }
@@ -838,11 +849,12 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
         emit ClaimedFee(feeAmount);
     }
 
-    /// @notice Current head claims accrued creator share. Frozen during succession.
+    /// @notice Current head claims accrued creator share.
+    /// @dev Blocked while succession is open — creator share routes to Family Vault instead.
     function claimCreatorFees(address _token) external nonReentrant {
         TokenInfo storage info = tokens[_token];
         require(info.tokenAddress != address(0), "Invalid token");
-        require(!feesFrozen(_token), "fees frozen");
+        require(!feesFrozen(_token), "in succession: fees to vault");
         address recipient = info.feeRecipient;
         // Only the active head — creator cannot claim after succession.
         require(msg.sender == recipient, "not head");
@@ -857,6 +869,20 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
 
         _safeTransferETH(recipient, amount);
         emit ClaimedCreatorFee(_token, recipient, amount);
+    }
+
+    /// @notice Anyone may flush pending personal creator fees into the Family Vault while succession is open.
+    function flushCreatorFeesToVault(address _token) external nonReentrant {
+        require(feesFrozen(_token), "not in succession");
+        TokenInfo storage info = tokens[_token];
+        require(info.tokenAddress != address(0), "Invalid token");
+        address vault = info.familyVault;
+        require(vault != address(0), "no vault");
+        uint256 amount = creatorFees[_token];
+        require(amount > 0, "no fees");
+        creatorFees[_token] = 0;
+        _safeTransferETH(vault, amount);
+        emit ClaimedCreatorFee(_token, vault, amount);
     }
 
     receive() external payable {}

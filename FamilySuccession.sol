@@ -27,6 +27,9 @@ contract FamilySuccession is Ownable, ReentrancyGuard {
     /// @notice Head must act within this window or anyone can open succession (seconds).
     uint256 public inactivePeriod;
 
+    /// @notice True while succession is open. Does not freeze fee *income*:
+    ///         launcher/LpLocker route creator share to Family Vault instead.
+    ///         Still blocks head claim, heartbeat, and abdicate until settle.
     mapping(address => bool) public feesFrozen;
     mapping(address => uint64) public lastHeadAction;
     mapping(address => uint8) public successionReason;
@@ -57,7 +60,7 @@ contract FamilySuccession is Ownable, ReentrancyGuard {
     /// @param _launcher Family launcher factory (ETH or Arc).
     /// @param _inactivePeriod Seconds (e.g. 1 hours test, 14 days prod).
     constructor(address _launcher, uint256 _inactivePeriod) Ownable(msg.sender) {
-        require(_inactivePeriod > 0, "period=0");
+        require(_inactivePeriod >= 1 hours, "period < 1h");
         launcher = ILauncherForSuccession(_launcher);
         inactivePeriod = _inactivePeriod;
         emit LauncherUpdated(_launcher);
@@ -67,7 +70,7 @@ contract FamilySuccession is Ownable, ReentrancyGuard {
     // ─── Admin (no factory redeploy) ─────────────────────────────────────────
 
     function setInactivePeriod(uint256 periodSeconds) external onlyOwner {
-        require(periodSeconds > 0, "period=0");
+        require(periodSeconds >= 1 hours, "period < 1h");
         require(periodSeconds <= 365 days, "period too long");
         inactivePeriod = periodSeconds;
         emit InactivePeriodUpdated(periodSeconds);
