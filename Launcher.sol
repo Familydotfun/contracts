@@ -338,7 +338,7 @@ contract LauncherFactory is Ownable, ReentrancyGuard {
         CREATOR_FEE_SHARE_BPS = 7000; // bonding: 70% creator, 30% platform
         BPS_DENOMINATOR = 10000;
         LIQUIDITY_MIGRATION_FEE = 18 ether / 1000;
-        GRADUATION_ETH_THRESHOLD = 45 ether / 10; // 4.5 ETH
+        GRADUATION_ETH_THRESHOLD = 4 ether; // mainnet: 4 ETH
     }
 
     function setDexInfra(

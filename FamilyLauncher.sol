@@ -375,7 +375,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         R_TOKEN_RESERVE = 793_100_000 ether;
         TRADE_FEE_BPS = 100; // 1% fee in basis points
         CREATOR_FEE_SHARE_BPS = 7000; // bonding: 70% creator, 30% platform
-        GRADUATION_ETH_THRESHOLD = 45 ether / 10; // 4.5 ETH
+        GRADUATION_ETH_THRESHOLD = 4 ether; // mainnet: 4 ETH (test overrides via updateGraduationThreshold)
     }
 
     // ─── Admin (ops fix H1: owner should be a Safe multisig + Timelock) ─────
