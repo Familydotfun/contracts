@@ -4,8 +4,8 @@ pragma solidity ^0.8.28;
 /// @title FamilyLauncher — direct Uniswap V3 launcher for FamilyToken.
 /// @notice Mints 1B FamilyTokens, sends the user-chosen treasury (5-10%) to a FamilyVault,
 ///         and launches the remainder directly into a locked Uniswap V3 (1% fee) pool at a
-///         $30,000 USD starting market cap. An anti-snipe wrapper taxes early V3 buys/sells
-///         (99% -> 1% over 60s) while the underlying liquidity lives on Uniswap V3.
+///         fixed quote-token reserve (e.g. 16 ETH / 30,000 USDG). An anti-snipe wrapper taxes
+///         early V3 buys/sells (99% -> 1% over 60s) while the underlying liquidity lives on Uniswap V3.
 /// @dev Owner is expected to be a Safe multisig behind a TimelockController.
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
@@ -145,7 +145,6 @@ error DexNotSet();
 error RouterNotSet();
 error LockerZero();
 error TreasuryZero();
-error EthUsdPriceZero();
 error ZeroPolicy();
 error ZeroVaultFactory();
 error ZeroToken();
@@ -317,13 +316,11 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     uint256 public totalFee;
     /// @notice Platform treasury multisig — set once at deploy, cannot be changed.
     address public immutable platformFeeRecipient;
-    /// @notice ETH/USD price used to target a $30k market cap, 18 decimals.
-    uint256 public ethUsdPrice;
 
     /// @notice Fixed total supply: always 1B, 18 decimals.
     uint256 public constant DEFAULT_TOTAL_SUPPLY = 1_000_000_000 ether;
-    /// @notice Target starting market cap in USD, 18 decimals.
-    uint256 public constant TARGET_MC_USD = 30_000 * 1e18;
+    /// @notice Target quote-token reserve for the starting V3 price, per quote token.
+    ///         e.g. 16 ETH for WETH, 30_000 USDG for USDG. Set by owner after deploy.
     /// @notice Hard cap on wrapper fee (500 = 5%) — prevents owner fee-rug.
     uint256 public constant MAX_TRADE_FEE_BPS = 500;
     /// @notice Anti-snipe fee: 99% at launch, decaying linearly to the base fee
@@ -349,8 +346,8 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
 
     /// @notice Allowed quote tokens for new V3 pools.
     mapping(address => bool) public allowedQuoteTokens;
-    /// @notice USD price per whole quote token, 18 decimals.
-    mapping(address => uint256) public quoteTokenUsdPrice;
+    /// @notice Target reserve amount per quote token (raw units) used to set the launch price.
+    mapping(address => uint256) public targetReserve;
     /// @notice Accrued platform fees per non-ETH quote token.
     mapping(address => uint256) public platformFeeByToken;
 
@@ -388,7 +385,8 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     event ClaimedFee(uint256 amount);
     event ClaimedPlatformFee(address indexed quoteToken, uint256 amount);
     event ClaimedCreatorFee(address indexed token, address indexed recipient, uint256 amount);
-    event QuoteTokenUpdated(address indexed token, bool allowed, uint256 usdPrice);
+    event QuoteTokenUpdated(address indexed token, bool allowed);
+    event TargetReserveUpdated(address indexed token, uint256 amount);
     event FeeSplit(address indexed token, uint256 platformShare, uint256 creatorShare);
     /// @notice Vault refused an ETH fee payout; amount accrued to creatorFees instead.
     event VaultPayoutFailed(address indexed token, address indexed vault, uint256 amount);
@@ -404,7 +402,6 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     event VaultFactoryUpdated(address factory_);
     event LpLockerUpdated(address indexed locker);
     event DexInfraUpdated(address positionManager, address swapRouter, address factoryV3);
-    event EthUsdPriceUpdated(uint256 price);
     event Swept(address token, address indexed to, uint256 amount);
 
     /// @param _positionManager Uniswap V3 NonfungiblePositionManager (or mock)
@@ -413,38 +410,27 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     /// @param _weth WETH9
     /// @param _lpLocker FamilyLpLocker
     /// @param _platformFeeRecipient Immutable platform treasury
-    /// @param _ethUsdPrice Initial ETH/USD price, 18 decimals
-    /// @param _defaultUsdG Optional default USDG quote token (0 to skip)
     constructor(
         address _positionManager,
         address _swapRouter,
         address _factoryV3,
         address _weth,
         address _lpLocker,
-        address _platformFeeRecipient,
-        uint256 _ethUsdPrice,
-        address _defaultUsdG
+        address _platformFeeRecipient
     ) Ownable(msg.sender) {
                 if (!(_positionManager != address(0) && _swapRouter != address(0))) revert DexNotSet();
                 if (!(_factoryV3 != address(0) && _weth != address(0))) revert DexNotSet();
                 if (!(_lpLocker != address(0))) revert LockerZero();
                 if (!(_platformFeeRecipient != address(0))) revert TreasuryZero();
-                if (!(_ethUsdPrice > 0)) revert EthUsdPriceZero();
         positionManager = _positionManager;
         swapRouter = _swapRouter;
         uniswapFactory = _factoryV3;
         WETH = _weth;
         lpLocker = _lpLocker;
         platformFeeRecipient = _platformFeeRecipient;
-        ethUsdPrice = _ethUsdPrice;
 
-        // ETH (WETH) is always allowed; USDG is pre-configured if supplied.
+        // WETH is always allowed as a quote token.
         allowedQuoteTokens[_weth] = true;
-        quoteTokenUsdPrice[_weth] = _ethUsdPrice;
-        if (_defaultUsdG != address(0)) {
-            allowedQuoteTokens[_defaultUsdG] = true;
-            quoteTokenUsdPrice[_defaultUsdG] = 1e18;
-        }
 
         TRADE_FEE_BPS = 100; // 1% base
         CREATOR_FEE_SHARE_BPS = 7000; // 70% creator, 30% platform
@@ -488,25 +474,21 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         emit VaultFactoryUpdated(factory_);
     }
 
-    function updateEthUsdPrice(uint256 _ethUsdPrice) external onlyOwner {
-                if (!(_ethUsdPrice > 0)) revert EthUsdPriceZero();
-        ethUsdPrice = _ethUsdPrice;
-        quoteTokenUsdPrice[WETH] = _ethUsdPrice;
-        emit EthUsdPriceUpdated(_ethUsdPrice);
+    /// @notice Add or remove an allowed quote token. Only allowed tokens can be used in launchFamily.
+    function setAllowedQuoteToken(address token, bool allowed) external onlyOwner {
+                if (!(token != address(0))) revert ZeroToken();
+        allowedQuoteTokens[token] = allowed;
+        emit QuoteTokenUpdated(token, allowed);
     }
 
-    /// @notice Add or remove an allowed quote token. Only allowed tokens can be used in launchFamily.
-    function setAllowedQuoteToken(address token, bool allowed, uint256 usdPrice) external onlyOwner {
+    /// @notice Set the target reserve for a quote token. This determines the starting V3 price.
+    /// @param token Quote token address.
+    /// @param amount Target reserve in raw quote units (e.g. 16 ether for WETH, 30000 ether for USDG).
+    function setTargetReserve(address token, uint256 amount) external onlyOwner {
                 if (!(token != address(0))) revert ZeroToken();
-        if (allowed) {
-                        if (!(usdPrice > 0)) revert PriceZero();
-            allowedQuoteTokens[token] = true;
-            quoteTokenUsdPrice[token] = usdPrice;
-        } else {
-            allowedQuoteTokens[token] = false;
-            quoteTokenUsdPrice[token] = 0;
-        }
-        emit QuoteTokenUpdated(token, allowed, usdPrice);
+                if (!(amount > 0)) revert PriceZero();
+        targetReserve[token] = amount;
+        emit TargetReserveUpdated(token, amount);
     }
 
     function pause() external onlyOwner {
@@ -941,28 +923,18 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         );
     }
 
-    /// @dev Starting sqrtPriceX96 for a $30k USD market cap in the given quote token.
+    /// @dev Starting sqrtPriceX96 from the quote token's target reserve.
+    ///      The launch price is set so the full 1B supply is valued at the target reserve.
     function _startingSqrtPriceX96(address familyToken, address quoteToken)
         internal
         view
         returns (uint160)
     {
-        uint256 quotePriceUsd = quoteTokenUsdPrice[quoteToken];
-                if (!(quotePriceUsd > 0)) revert PriceZero();
+        uint256 reserve = targetReserve[quoteToken];
+                if (!(reserve > 0)) revert PriceZero();
 
-        // USD per whole family token, 18 decimals.
-        uint256 priceUsdPerToken = Math.mulDiv(
-            TARGET_MC_USD,
-            1e18,
-            DEFAULT_TOTAL_SUPPLY
-        );
         // Quote-token raw units per family-token raw unit.
-        uint8 quoteDecimals = IERC20(quoteToken).decimals();
-        uint256 priceQuotePerUnit = Math.mulDiv(
-            priceUsdPerToken,
-            10 ** uint256(quoteDecimals),
-            quotePriceUsd
-        );
+        uint256 priceQuotePerUnit = Math.mulDiv(reserve, 1e18, DEFAULT_TOTAL_SUPPLY);
                 if (!(priceQuotePerUnit > 0)) revert PriceZero();
 
         bool familyIsToken0 = familyToken < quoteToken;
