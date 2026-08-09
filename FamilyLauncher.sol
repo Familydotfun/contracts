@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 /// @title FamilyLauncher — direct Uniswap V3 launcher for FamilyToken.
 /// @notice Mints 1B FamilyTokens, sends the user-chosen treasury (1-5%) to a FamilyVault,
 ///         and launches the remainder directly into a locked Uniswap V3 (1% fee) pool at a
-///         $10,000 USD starting market cap. An anti-snipe wrapper taxes early V3 buys/sells
+///         $30,000 USD starting market cap. An anti-snipe wrapper taxes early V3 buys/sells
 ///         (99% -> 1% over 60s) while the underlying liquidity lives on Uniswap V3.
 /// @dev Owner is expected to be a Safe multisig behind a TimelockController.
 
@@ -317,13 +317,13 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     uint256 public totalFee;
     /// @notice Platform treasury multisig — set once at deploy, cannot be changed.
     address public immutable platformFeeRecipient;
-    /// @notice ETH/USD price used to target a $10k market cap, 18 decimals.
+    /// @notice ETH/USD price used to target a $30k market cap, 18 decimals.
     uint256 public ethUsdPrice;
 
     /// @notice Fixed total supply: always 1B, 18 decimals.
     uint256 public constant DEFAULT_TOTAL_SUPPLY = 1_000_000_000 ether;
     /// @notice Target starting market cap in USD, 18 decimals.
-    uint256 public constant TARGET_MC_USD = 10_000 * 1e18;
+    uint256 public constant TARGET_MC_USD = 30_000 * 1e18;
     /// @notice Hard cap on wrapper fee (500 = 5%) — prevents owner fee-rug.
     uint256 public constant MAX_TRADE_FEE_BPS = 500;
     /// @notice Anti-snipe fee: 99% at launch, decaying linearly to the base fee
@@ -734,7 +734,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         // Enable trading immediately.
         token.enableTrading();
 
-        // Create the canonical V3 pool at the $10k USD starting market cap and add
+        // Create the canonical V3 pool at the $30k USD starting market cap and add
         // the remaining tokens as single-sided liquidity.
         (address pool, uint256 positionTokenId, , ) = _launchV3Liquidity(
             tokenAddr,
@@ -790,7 +790,8 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     event EndowmentSettled(address indexed token, address indexed vault, uint256 amount);
     event EndowmentPending(address indexed token, address indexed vault, uint256 amount);
 
-    /// @dev Create + initialize the V3 pool, add single-sided token liquidity, lock NFT.
+    /// @dev Create or reuse the canonical V3 pool, verify/start the target price,
+    ///      add single-sided token liquidity, and lock the LP NFT.
     function _launchV3Liquidity(
         address familyToken,
         address quoteToken,
@@ -807,15 +808,26 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     {
         uint160 sqrtPriceX96 = _startingSqrtPriceX96(familyToken, quoteToken);
 
-                if (!(
-            IUniswapV3Factory(uniswapFactory).getPool(familyToken, quoteToken, POOL_FEE) ==
-                address(0))) revert PoolExistsUnsafe();
-        pool = IUniswapV3Factory(uniswapFactory).createPool(
+        pool = IUniswapV3Factory(uniswapFactory).getPool(
             familyToken,
             quoteToken,
             POOL_FEE
         );
-        IUniswapV3PoolMinimal(pool).initialize(sqrtPriceX96);
+        if (pool == address(0)) {
+            // Normal path: create and initialize the canonical pool.
+            pool = IUniswapV3Factory(uniswapFactory).createPool(
+                familyToken,
+                quoteToken,
+                POOL_FEE
+            );
+            IUniswapV3PoolMinimal(pool).initialize(sqrtPriceX96);
+        } else {
+            // Front-run recovery path: pool already exists. Only accept it if the
+            // price matches the target $30k market cap, preventing price manipulation.
+            (uint160 existingSqrtPriceX96, , , , , , ) = IUniswapV3PoolMinimal(pool)
+                .slot0();
+            if (existingSqrtPriceX96 != sqrtPriceX96) revert PoolExistsUnsafe();
+        }
         emit DexPoolReserved(familyToken, pool, sqrtPriceX96);
 
         // Read the initialized tick and round to a usable boundary so the position
@@ -921,7 +933,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         );
     }
 
-    /// @dev Starting sqrtPriceX96 for a $10k USD market cap in the given quote token.
+    /// @dev Starting sqrtPriceX96 for a $30k USD market cap in the given quote token.
     function _startingSqrtPriceX96(address familyToken, address quoteToken)
         internal
         view
