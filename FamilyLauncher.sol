@@ -131,7 +131,68 @@ interface IERC20 {
     function balanceOf(address account) external view returns (uint256);
     function transfer(address to, uint256 value) external returns (bool);
     function transferFrom(address from, address to, uint256 value) external returns (bool);
+    function decimals() external view returns (uint8);
 }
+
+// ─── Shared custom errors (used by FamilyToken + FamilyLauncher) ───────────
+error OnlyFactory();
+error SupplyZero();
+error InsufficientBalance();
+error InsufficientAllowance();
+error TransfersLocked();
+error ZeroAddress();
+error DexNotSet();
+error RouterNotSet();
+error LockerZero();
+error TreasuryZero();
+error EthUsdPriceZero();
+error ZeroPolicy();
+error ZeroVaultFactory();
+error ZeroToken();
+error PriceZero();
+error PriceOverflow();
+error FeeTooHigh();
+error ShareTooHigh();
+error OnlySuccession();
+error InvalidToken();
+error ZeroAddr();
+error SyncOk();
+error NoHead();
+error NameLength();
+error SymbolLength();
+error NameCharset();
+error SymbolCharset();
+error NoLaunchPolicy();
+error NoVaultFactory();
+error QuoteNotAllowed();
+error LaunchFeeInsufficient();
+error EthDevBuyOnlyWeth();
+error TokenMustBeBaba();
+error EndowmentTransferFailed();
+error NoTokensForLp();
+error DevBuyZero();
+error EthMismatch();
+error MustSendEth();
+error FeeExceedsPayment();
+error DoNotSendEth();
+error QuoteInZero();
+error BuyZero();
+error AmountZero();
+error SwapZero();
+error Slippage();
+error QuoteTransferFailed();
+error EthTransferFailed();
+error TokenTransferFailed();
+error TransferFailed();
+error NoFees();
+error SupplyFixed();
+error PoolExistsUnsafe();
+error NoQuoteToken();
+error TouchesReserves();
+error NotHead();
+error FeesFrozen();
+error NotInSuccession();
+error NoVault();
 
 /// @notice Fixed-supply ERC20-like token. Entire supply minted once to the factory.
 ///         No further minting. Transfers locked until enableTrading() at launch.
@@ -151,12 +212,12 @@ contract FamilyToken {
     event TradingEnabled();
 
     modifier onlyFactory() {
-        require(msg.sender == factory, "Only factory");
+        if (msg.sender != factory) revert OnlyFactory();
         _;
     }
 
     constructor(string memory _name, string memory _symbol, uint256 _totalSupply) {
-        require(_totalSupply > 0, "supply=0");
+        if (_totalSupply == 0) revert SupplyZero();
         name = _name;
         symbol = _symbol;
         factory = msg.sender;
@@ -174,7 +235,7 @@ contract FamilyToken {
         if (tradingEnabled) return;
         if (from == address(0) || to == address(0)) return;
         if (from == factory || to == factory) return;
-        revert("Transfers locked until launch");
+        revert TransfersLocked();
     }
 
     function approve(address spender, uint256 amount) external returns (bool) {
@@ -185,7 +246,7 @@ contract FamilyToken {
 
     function transfer(address to, uint256 amount) external returns (bool) {
         _checkTransfer(msg.sender, to);
-        require(balanceOf[msg.sender] >= amount, "Insufficient balance");
+        if (balanceOf[msg.sender] < amount) revert InsufficientBalance();
         balanceOf[msg.sender] -= amount;
         balanceOf[to] += amount;
         emit Transfer(msg.sender, to, amount);
@@ -194,8 +255,8 @@ contract FamilyToken {
 
     function transferFrom(address from, address to, uint256 amount) external returns (bool) {
         _checkTransfer(from, to);
-        require(balanceOf[from] >= amount, "Insufficient balance");
-        require(allowance[from][msg.sender] >= amount, "Insufficient allowance");
+        if (balanceOf[from] < amount) revert InsufficientBalance();
+        if (allowance[from][msg.sender] < amount) revert InsufficientAllowance();
         balanceOf[from] -= amount;
         allowance[from][msg.sender] -= amount;
         balanceOf[to] += amount;
@@ -217,6 +278,8 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         bool feesToVault;
         address familyVault;
         uint256 treasuryTokens;
+        /// @notice Quote token for the V3 pool (WETH, USDG, etc.)
+        address quoteToken;
         /// @notice Uniswap V3 pool after launch
         address dexPool;
         /// @notice V3 position NFT id held by lpLocker
@@ -281,8 +344,15 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     /// @notice Deploys FamilyVault per family (swappable implementation).
     address public vaultFactory;
 
-    /// @notice Σ creatorFees across all tokens.
+    /// @notice Σ creatorFees across all tokens (ETH-denominated only).
     uint256 public totalCreatorFees;
+
+    /// @notice Allowed quote tokens for new V3 pools.
+    mapping(address => bool) public allowedQuoteTokens;
+    /// @notice USD price per whole quote token, 18 decimals.
+    mapping(address => uint256) public quoteTokenUsdPrice;
+    /// @notice Accrued platform fees per non-ETH quote token.
+    mapping(address => uint256) public platformFeeByToken;
 
     /// @notice token => endowment amount transferred to vault but not yet settled.
     mapping(address => uint256) public pendingEndowment;
@@ -313,10 +383,12 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     );
     event DexPoolReserved(address indexed token, address indexed pool, uint160 sqrtPriceX96);
     event LaunchDust(address indexed token, uint256 leftoverTokens, uint256 leftoverWeth);
-    event V3Buy(address indexed token, address indexed buyer, uint256 ethIn, uint256 tokensOut);
-    event V3Sell(address indexed token, address indexed seller, uint256 tokensIn, uint256 ethOut);
+    event Buy(address indexed token, address indexed buyer, uint256 ethIn, uint256 tokensOut);
+    event Sell(address indexed token, address indexed seller, uint256 tokensIn, uint256 ethOut);
     event ClaimedFee(uint256 amount);
+    event ClaimedPlatformFee(address indexed quoteToken, uint256 amount);
     event ClaimedCreatorFee(address indexed token, address indexed recipient, uint256 amount);
+    event QuoteTokenUpdated(address indexed token, bool allowed, uint256 usdPrice);
     event FeeSplit(address indexed token, uint256 platformShare, uint256 creatorShare);
     /// @notice Vault refused an ETH fee payout; amount accrued to creatorFees instead.
     event VaultPayoutFailed(address indexed token, address indexed vault, uint256 amount);
@@ -342,6 +414,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     /// @param _lpLocker FamilyLpLocker
     /// @param _platformFeeRecipient Immutable platform treasury
     /// @param _ethUsdPrice Initial ETH/USD price, 18 decimals
+    /// @param _defaultUsdG Optional default USDG quote token (0 to skip)
     constructor(
         address _positionManager,
         address _swapRouter,
@@ -349,13 +422,14 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         address _weth,
         address _lpLocker,
         address _platformFeeRecipient,
-        uint256 _ethUsdPrice
+        uint256 _ethUsdPrice,
+        address _defaultUsdG
     ) Ownable(msg.sender) {
-        require(_positionManager != address(0) && _swapRouter != address(0), "dex=0");
-        require(_factoryV3 != address(0) && _weth != address(0), "dex2=0");
-        require(_lpLocker != address(0), "locker=0");
-        require(_platformFeeRecipient != address(0), "treasury=0");
-        require(_ethUsdPrice > 0, "ethUsdPrice=0");
+                if (!(_positionManager != address(0) && _swapRouter != address(0))) revert DexNotSet();
+                if (!(_factoryV3 != address(0) && _weth != address(0))) revert DexNotSet();
+                if (!(_lpLocker != address(0))) revert LockerZero();
+                if (!(_platformFeeRecipient != address(0))) revert TreasuryZero();
+                if (!(_ethUsdPrice > 0)) revert EthUsdPriceZero();
         positionManager = _positionManager;
         swapRouter = _swapRouter;
         uniswapFactory = _factoryV3;
@@ -363,6 +437,14 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         lpLocker = _lpLocker;
         platformFeeRecipient = _platformFeeRecipient;
         ethUsdPrice = _ethUsdPrice;
+
+        // ETH (WETH) is always allowed; USDG is pre-configured if supplied.
+        allowedQuoteTokens[_weth] = true;
+        quoteTokenUsdPrice[_weth] = _ethUsdPrice;
+        if (_defaultUsdG != address(0)) {
+            allowedQuoteTokens[_defaultUsdG] = true;
+            quoteTokenUsdPrice[_defaultUsdG] = 1e18;
+        }
 
         TRADE_FEE_BPS = 100; // 1% base
         CREATOR_FEE_SHARE_BPS = 7000; // 70% creator, 30% platform
@@ -384,7 +466,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     }
 
     function setLpLocker(address _lpLocker) external onlyOwner {
-        require(_lpLocker != address(0), "locker=0");
+                if (!(_lpLocker != address(0))) revert LockerZero();
         lpLocker = _lpLocker;
         emit LpLockerUpdated(_lpLocker);
     }
@@ -395,21 +477,36 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     }
 
     function setLaunchPolicy(address policy) external onlyOwner {
-        require(policy != address(0), "zero policy");
+                if (!(policy != address(0))) revert ZeroPolicy();
         launchPolicy = policy;
         emit LaunchPolicyUpdated(policy);
     }
 
     function setVaultFactory(address factory_) external onlyOwner {
-        require(factory_ != address(0), "zero vault factory");
+                if (!(factory_ != address(0))) revert ZeroVaultFactory();
         vaultFactory = factory_;
         emit VaultFactoryUpdated(factory_);
     }
 
     function updateEthUsdPrice(uint256 _ethUsdPrice) external onlyOwner {
-        require(_ethUsdPrice > 0, "ethUsdPrice=0");
+                if (!(_ethUsdPrice > 0)) revert EthUsdPriceZero();
         ethUsdPrice = _ethUsdPrice;
+        quoteTokenUsdPrice[WETH] = _ethUsdPrice;
         emit EthUsdPriceUpdated(_ethUsdPrice);
+    }
+
+    /// @notice Add or remove an allowed quote token. Only allowed tokens can be used in launchFamily.
+    function setAllowedQuoteToken(address token, bool allowed, uint256 usdPrice) external onlyOwner {
+                if (!(token != address(0))) revert ZeroToken();
+        if (allowed) {
+                        if (!(usdPrice > 0)) revert PriceZero();
+            allowedQuoteTokens[token] = true;
+            quoteTokenUsdPrice[token] = usdPrice;
+        } else {
+            allowedQuoteTokens[token] = false;
+            quoteTokenUsdPrice[token] = 0;
+        }
+        emit QuoteTokenUpdated(token, allowed, usdPrice);
     }
 
     function pause() external onlyOwner {
@@ -421,12 +518,12 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     }
 
     function updateFeeRate(uint256 value) external onlyOwner {
-        require(value <= MAX_TRADE_FEE_BPS, "fee too high");
+                if (!(value <= MAX_TRADE_FEE_BPS)) revert FeeTooHigh();
         TRADE_FEE_BPS = value;
     }
 
     function updateCreatorFeeShare(uint256 value) external onlyOwner {
-        require(value <= BPS_DENOMINATOR, "share > 100%");
+                if (!(value <= BPS_DENOMINATOR)) revert ShareTooHigh();
         CREATOR_FEE_SHARE_BPS = value;
     }
 
@@ -448,6 +545,10 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         return tokens[token].feeRecipient;
     }
 
+    function quoteTokenOf(address token) external view returns (address) {
+        return tokens[token].quoteToken;
+    }
+
     function feesFrozen(address token) public view returns (bool) {
         if (successionModule == address(0)) return false;
         return IFamilySuccession(successionModule).feesFrozen(token);
@@ -467,9 +568,9 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     // ─── Succession head wiring ──────────────────────────────────────────────
 
     function applySuccessionHead(address token, address newHead) external {
-        require(msg.sender == successionModule, "only succession");
-        require(tokens[token].tokenAddress != address(0), "Invalid token");
-        require(newHead != address(0), "zero addr");
+                if (!(msg.sender == successionModule)) revert OnlySuccession();
+                if (!(tokens[token].tokenAddress != address(0))) revert InvalidToken();
+                if (!(newHead != address(0))) revert ZeroAddr();
         tokens[token].feeRecipient = newHead;
         if (lpLocker != address(0) && tokens[token].liquidityMigrated) {
             IFamilyLpLocker(lpLocker).updateFeeRecipient(token, newHead);
@@ -492,48 +593,64 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     }
 
     function resyncHead(address token) external nonReentrant {
-        require(headSyncPending[token], "sync ok");
+                if (!(headSyncPending[token])) revert SyncOk();
         address head = tokens[token].feeRecipient;
-        require(head != address(0), "no head");
+                if (!(head != address(0))) revert NoHead();
         _syncVaultHead(token, head);
     }
 
     // ─── Fee distribution ────────────────────────────────────────────────────
 
-    function _payVaultOrAccrue(address token, address vault, uint256 amount) internal {
-        (bool ok, ) = vault.call{value: amount}("");
+    function _payVaultOrAccrue(
+        address token,
+        address vault,
+        address feeToken,
+        uint256 amount,
+        bool isEthFee
+    ) internal {
+        bool ok;
+        if (isEthFee) {
+            (ok, ) = vault.call{value: amount}("");
+        } else {
+            ok = IERC20(feeToken).transfer(vault, amount);
+        }
         if (!ok) {
             creatorFees[token] += amount;
-            totalCreatorFees += amount;
+            if (isEthFee) totalCreatorFees += amount;
             emit VaultPayoutFailed(token, vault, amount);
         }
     }
 
-    function _distributeFee(address token, uint256 fee) internal {
+    function _distributeFee(address token, address feeToken, uint256 fee) internal {
         if (fee == 0) return;
         uint256 creatorShare = (fee * CREATOR_FEE_SHARE_BPS) / BPS_DENOMINATOR;
         uint256 platformShare = fee - creatorShare;
         TokenInfo storage info = tokens[token];
+        bool isEthFee = feeToken == WETH;
         if (creatorShare > 0) {
             bool inSuccession = feesFrozen(token);
             address vault = info.familyVault;
-            if (inSuccession && vault != address(0)) {
-                uint256 pending = creatorFees[token];
-                if (pending > 0) {
-                    creatorFees[token] = 0;
-                    totalCreatorFees -= pending;
-                    creatorShare += pending;
+            if ((inSuccession || info.feesToVault) && vault != address(0)) {
+                if (inSuccession) {
+                    uint256 pending = creatorFees[token];
+                    if (pending > 0) {
+                        creatorFees[token] = 0;
+                        if (isEthFee) totalCreatorFees -= pending;
+                        creatorShare += pending;
+                    }
                 }
-                _payVaultOrAccrue(token, vault, creatorShare);
-            } else if (info.feesToVault && vault != address(0)) {
-                _payVaultOrAccrue(token, vault, creatorShare);
+                _payVaultOrAccrue(token, vault, feeToken, creatorShare, isEthFee);
             } else {
                 creatorFees[token] += creatorShare;
-                totalCreatorFees += creatorShare;
+                if (isEthFee) totalCreatorFees += creatorShare;
             }
         }
         if (platformShare > 0) {
-            totalFee += platformShare;
+            if (isEthFee) {
+                totalFee += platformShare;
+            } else {
+                platformFeeByToken[feeToken] += platformShare;
+            }
         }
         emit FeeSplit(token, platformShare, creatorShare);
     }
@@ -543,13 +660,13 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     function _checkNameSymbol(string memory _name, string memory _symbol) internal pure {
         bytes memory n = bytes(_name);
         bytes memory s = bytes(_symbol);
-        require(n.length > 0 && n.length <= 32, "name length");
-        require(s.length > 0 && s.length <= 11, "symbol length");
+                if (!(n.length > 0 && n.length <= 32)) revert NameLength();
+                if (!(s.length > 0 && s.length <= 11)) revert SymbolLength();
         for (uint256 i = 0; i < n.length; i++) {
-            require(n[i] >= 0x20 && n[i] <= 0x7e, "name charset");
+                        if (!(n[i] >= 0x20 && n[i] <= 0x7e)) revert NameCharset();
         }
         for (uint256 i = 0; i < s.length; i++) {
-            require(s[i] >= 0x20 && s[i] <= 0x7e, "symbol charset");
+                        if (!(s[i] >= 0x20 && s[i] <= 0x7e)) revert SymbolCharset();
         }
     }
 
@@ -558,6 +675,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     /// @param minTokensOut Slippage bound for the optional dev buy. Pass 0 to skip.
     /// @param snipeExemptA Optional team wallet: pays base fee on buys during snipe window.
     /// @param snipeExemptB Optional second team wallet.
+    /// @param quoteToken Quote asset for the V3 pool (must be allowlisted).
     function launchFamily(
         string memory _name,
         string memory _symbol,
@@ -568,29 +686,33 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         bytes32 salt,
         uint256 minTokensOut,
         address snipeExemptA,
-        address snipeExemptB
+        address snipeExemptB,
+        address quoteToken
     ) external payable nonReentrant whenNotPaused {
-        require(launchPolicy != address(0), "no launch policy");
-        require(vaultFactory != address(0), "no vault factory");
-        require(uniswapFactory != address(0) && WETH != address(0), "dex not set");
-        require(positionManager != address(0) && swapRouter != address(0), "router not set");
+                if (!(launchPolicy != address(0))) revert NoLaunchPolicy();
+                if (!(vaultFactory != address(0))) revert NoVaultFactory();
+                if (!(uniswapFactory != address(0) && WETH != address(0))) revert DexNotSet();
+                if (!(positionManager != address(0) && swapRouter != address(0))) revert RouterNotSet();
+                if (!(allowedQuoteTokens[quoteToken])) revert QuoteNotAllowed();
         _checkNameSymbol(_name, _symbol);
-        require(
-            totalSupply_ == 0 || totalSupply_ == DEFAULT_TOTAL_SUPPLY,
-            "supply fixed 1B"
-        );
+                if (!(
+            totalSupply_ == 0 || totalSupply_ == DEFAULT_TOTAL_SUPPLY)) revert SupplyFixed();
         IFamilyLaunchPolicy(launchPolicy).requireValidTreasuryBps(treasuryBps);
         uint256 fee = IFamilyLaunchPolicy(launchPolicy).launchFee();
-        require(msg.value >= fee, "launch fee");
+                if (!(msg.value >= fee)) revert LaunchFeeInsufficient();
         uint256 supply = DEFAULT_TOTAL_SUPPLY;
         uint256 treasuryTokens = (supply * uint256(treasuryBps)) / BPS_DENOMINATOR;
 
         totalFee += fee;
         uint256 buyValue = msg.value - fee;
+        // ETH-only dev buy for now; ERC20 quote launches start with no dev buy.
+        if (quoteToken != WETH) {
+                        if (!(buyValue == 0)) revert EthDevBuyOnlyWeth();
+        }
 
         FamilyToken token = new FamilyToken{salt: salt}(_name, _symbol, supply);
         address tokenAddr = address(token);
-        require(_isBabaAddress(tokenAddr), "token must be 0xbaba");
+                if (!(_isBabaAddress(tokenAddr))) revert TokenMustBeBaba();
 
         address vault = IFamilyVaultFactory(vaultFactory).createVault(
             tokenAddr,
@@ -600,7 +722,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
 
         // Transfer treasury to vault and notify it.
         if (treasuryTokens > 0 && vault != address(0)) {
-            require(token.transfer(vault, treasuryTokens), "endowment transfer failed");
+                        if (!(token.transfer(vault, treasuryTokens))) revert EndowmentTransferFailed();
             try IFamilyVault(vault).receiveEndowment(treasuryTokens) {
                 emit EndowmentSettled(tokenAddr, vault, treasuryTokens);
             } catch {
@@ -616,6 +738,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         // the remaining tokens as single-sided liquidity.
         (address pool, uint256 positionTokenId, , ) = _launchV3Liquidity(
             tokenAddr,
+            quoteToken,
             vault,
             feeRecipient == address(0) ? msg.sender : feeRecipient
         );
@@ -629,6 +752,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         info.feesToVault = feesToVault;
         info.familyVault = vault;
         info.treasuryTokens = treasuryTokens;
+        info.quoteToken = quoteToken;
         info.dexPool = pool;
         info.positionTokenId = positionTokenId;
         info.lpUnlockTime = uint64(block.timestamp + 3650 days);
@@ -649,7 +773,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         // Optional dev buy against the new V3 pool.
         if (buyValue > 0) {
             uint256 tokensOut = _devBuy(tokenAddr, buyValue, minTokensOut);
-            emit V3Buy(tokenAddr, msg.sender, buyValue, tokensOut);
+            emit Buy(tokenAddr, msg.sender, buyValue, tokensOut);
         }
 
         if (successionModule != address(0)) {
@@ -669,6 +793,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     /// @dev Create + initialize the V3 pool, add single-sided token liquidity, lock NFT.
     function _launchV3Liquidity(
         address familyToken,
+        address quoteToken,
         address familyVault,
         address feeRecipient
     )
@@ -680,16 +805,14 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
             uint256 amount1
         )
     {
-        uint160 sqrtPriceX96 = _startingSqrtPriceX96(familyToken);
+        uint160 sqrtPriceX96 = _startingSqrtPriceX96(familyToken, quoteToken);
 
-        require(
-            IUniswapV3Factory(uniswapFactory).getPool(familyToken, WETH, POOL_FEE) ==
-                address(0),
-            "pool exists: unsafe"
-        );
+                if (!(
+            IUniswapV3Factory(uniswapFactory).getPool(familyToken, quoteToken, POOL_FEE) ==
+                address(0))) revert PoolExistsUnsafe();
         pool = IUniswapV3Factory(uniswapFactory).createPool(
             familyToken,
-            WETH,
+            quoteToken,
             POOL_FEE
         );
         IUniswapV3PoolMinimal(pool).initialize(sqrtPriceX96);
@@ -699,7 +822,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         // can be single-sided (token-only).
         (, int24 tick, , , , , ) = IUniswapV3PoolMinimal(pool).slot0();
         int24 boundTick;
-        bool familyIsToken0 = familyToken < WETH;
+        bool familyIsToken0 = familyToken < quoteToken;
         if (familyIsToken0) {
             boundTick = _nextUsableTick(tick);
         } else {
@@ -707,11 +830,11 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         }
 
         uint256 tokenBalance = IERC20(familyToken).balanceOf(address(this));
-        require(tokenBalance > 0, "no tokens for LP");
+                if (!(tokenBalance > 0)) revert NoTokensForLp();
 
         (address token0, address token1) = familyIsToken0
-            ? (familyToken, WETH)
-            : (WETH, familyToken);
+            ? (familyToken, quoteToken)
+            : (quoteToken, familyToken);
 
         INonfungiblePositionManager.MintParams memory params = INonfungiblePositionManager
             .MintParams({
@@ -748,9 +871,9 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         );
 
         uint256 leftoverTokens = IERC20(familyToken).balanceOf(address(this));
-        uint256 leftoverWeth = IWETH(WETH).balanceOf(address(this));
-        if (leftoverTokens > 0 || leftoverWeth > 0) {
-            emit LaunchDust(familyToken, leftoverTokens, leftoverWeth);
+        uint256 leftoverQuote = IERC20(quoteToken).balanceOf(address(this));
+        if (leftoverTokens > 0 || leftoverQuote > 0) {
+            emit LaunchDust(familyToken, leftoverTokens, leftoverQuote);
         }
 
         emit LaunchedV3(
@@ -798,25 +921,42 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         );
     }
 
-    /// @dev Starting sqrtPriceX96 for a $10k USD market cap.
-    function _startingSqrtPriceX96(address familyToken) internal view returns (uint160) {
-        // priceUsd_wei = TARGET_MC_USD * 1e18 / totalSupply
-        // priceEth_wei_per_token_wei = priceUsd_wei * 1e18 / ethUsdPrice
-        uint256 priceEth = Math.mulDiv(TARGET_MC_USD, 1e36, DEFAULT_TOTAL_SUPPLY * ethUsdPrice);
-        require(priceEth > 0, "price zero");
+    /// @dev Starting sqrtPriceX96 for a $10k USD market cap in the given quote token.
+    function _startingSqrtPriceX96(address familyToken, address quoteToken)
+        internal
+        view
+        returns (uint160)
+    {
+        uint256 quotePriceUsd = quoteTokenUsdPrice[quoteToken];
+                if (!(quotePriceUsd > 0)) revert PriceZero();
 
-        bool familyIsToken0 = familyToken < WETH;
+        // USD per whole family token, 18 decimals.
+        uint256 priceUsdPerToken = Math.mulDiv(
+            TARGET_MC_USD,
+            1e18,
+            DEFAULT_TOTAL_SUPPLY
+        );
+        // Quote-token raw units per family-token raw unit.
+        uint8 quoteDecimals = IERC20(quoteToken).decimals();
+        uint256 priceQuotePerUnit = Math.mulDiv(
+            priceUsdPerToken,
+            10 ** uint256(quoteDecimals),
+            quotePriceUsd
+        );
+                if (!(priceQuotePerUnit > 0)) revert PriceZero();
+
+        bool familyIsToken0 = familyToken < quoteToken;
         uint256 ratioX192;
         if (familyIsToken0) {
-            // token1/token0 = WETH/FamilyToken = priceEth
-            ratioX192 = Math.mulDiv(priceEth, uint256(1) << 192, 1e18);
+            // token1/token0 = Quote/FamilyToken = priceQuotePerUnit
+            ratioX192 = Math.mulDiv(priceQuotePerUnit, uint256(1) << 192, 1e18);
         } else {
-            // token1/token0 = FamilyToken/WETH = 1 / priceEth
-            ratioX192 = Math.mulDiv(1e18, uint256(1) << 192, priceEth);
+            // token1/token0 = FamilyToken/Quote = 1 / priceQuotePerUnit
+            ratioX192 = Math.mulDiv(1e18, uint256(1) << 192, priceQuotePerUnit);
         }
         uint256 root = Math.sqrt(ratioX192);
-        require(root > 0, "price zero");
-        require(root <= type(uint160).max, "price overflow");
+                if (!(root > 0)) revert PriceZero();
+                if (!(root <= type(uint160).max)) revert PriceOverflow();
         return uint160(root);
     }
 
@@ -861,55 +1001,91 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
             });
 
         tokensOut = ISwapRouter(swapRouter).exactInputSingle{value: 0}(params);
-        require(tokensOut > 0, "dev buy zero");
+                if (!(tokensOut > 0)) revert DevBuyZero();
     }
 
-    // ─── V3 trading wrapper (anti-snipe tax) ─────────────────────────────────
+    // ─── Trading wrapper (anti-snipe tax) ────────────────────────────────────
 
     /// @notice Buy tokens through the Uniswap V3 pool with an anti-snipe tax.
+    /// @param quoteIn Amount of quote token to spend (ETH value must match for WETH quote).
     /// @param minTokensOut Minimum tokens received after the wrapper tax + Uniswap fee.
-    function buyTokenV3(
+    function buyToken(
         address tokenAddr,
+        uint256 quoteIn,
         uint256 minTokensOut
     ) external payable nonReentrant whenNotPaused {
         TokenInfo storage info = tokens[tokenAddr];
-        require(info.tokenAddress != address(0), "Invalid token");
-        require(msg.value > 0, "Must send ETH");
+                if (!(info.tokenAddress != address(0))) revert InvalidToken();
+        address quoteToken = info.quoteToken;
+                if (!(quoteToken != address(0))) revert NoQuoteToken();
 
-        uint256 fee = (msg.value * _effectiveFeeBps(tokenAddr, msg.sender, true)) /
-            BPS_DENOMINATOR;
-        uint256 netEth = msg.value - fee;
-        require(netEth > 0, "fee exceeds payment");
+        uint256 tokensOut;
+        if (quoteToken == WETH) {
+                        if (!(msg.value == quoteIn)) revert EthMismatch();
+                        if (!(msg.value > 0)) revert MustSendEth();
 
-        _distributeFee(tokenAddr, fee);
+            uint256 fee = (msg.value * _effectiveFeeBps(tokenAddr, msg.sender, true)) /
+                BPS_DENOMINATOR;
+            uint256 netEth = msg.value - fee;
+                        if (!(netEth > 0)) revert FeeExceedsPayment();
 
-        uint256 tokensOut = _devBuy(tokenAddr, netEth, minTokensOut);
-        emit V3Buy(tokenAddr, msg.sender, msg.value, tokensOut);
+            _distributeFee(tokenAddr, WETH, fee);
+            tokensOut = _devBuy(tokenAddr, netEth, minTokensOut);
+            emit Buy(tokenAddr, msg.sender, msg.value, tokensOut);
+        } else {
+                        if (!(msg.value == 0)) revert DoNotSendEth();
+                        if (!(quoteIn > 0)) revert QuoteInZero();
+
+            uint256 fee = (quoteIn * _effectiveFeeBps(tokenAddr, msg.sender, true)) /
+                BPS_DENOMINATOR;
+            uint256 netQuote = quoteIn - fee;
+                        if (!(netQuote > 0)) revert FeeExceedsPayment();
+
+                        if (!(
+                IERC20(quoteToken).transferFrom(msg.sender, address(this), quoteIn))) revert QuoteTransferFailed();
+            _distributeFee(tokenAddr, quoteToken, fee);
+
+            IERC20(quoteToken).approve(swapRouter, netQuote);
+            ISwapRouter.ExactInputSingleParams memory params = ISwapRouter
+                .ExactInputSingleParams({
+                    tokenIn: quoteToken,
+                    tokenOut: tokenAddr,
+                    fee: POOL_FEE,
+                    recipient: msg.sender,
+                    deadline: block.timestamp + 300,
+                    amountIn: netQuote,
+                    amountOutMinimum: minTokensOut,
+                    sqrtPriceLimitX96: 0
+                });
+            tokensOut = ISwapRouter(swapRouter).exactInputSingle{value: 0}(params);
+                        if (!(tokensOut > 0)) revert BuyZero();
+            emit Buy(tokenAddr, msg.sender, quoteIn, tokensOut);
+        }
     }
 
 
     /// @notice Sell tokens through the Uniswap V3 pool with an anti-snipe tax.
     /// @param tokenAmount Tokens to sell.
-    /// @param minEthOut Minimum ETH received after the wrapper tax + Uniswap fee.
-    function sellTokenV3(
+    /// @param minQuoteOut Minimum quote token received after the wrapper tax + Uniswap fee.
+    function sellToken(
         address tokenAddr,
         uint256 tokenAmount,
-        uint256 minEthOut
+        uint256 minQuoteOut
     ) external nonReentrant whenNotPaused {
         TokenInfo storage info = tokens[tokenAddr];
-        require(info.tokenAddress != address(0), "Invalid token");
-        require(tokenAmount > 0, "Amount must be greater than 0");
+                if (!(info.tokenAddress != address(0))) revert InvalidToken();
+                if (!(tokenAmount > 0)) revert AmountZero();
+        address quoteToken = info.quoteToken;
+                if (!(quoteToken != address(0))) revert NoQuoteToken();
 
-        require(
-            IERC20(tokenAddr).transferFrom(msg.sender, address(this), tokenAmount),
-            "Transfer failed"
-        );
+                if (!(
+            IERC20(tokenAddr).transferFrom(msg.sender, address(this), tokenAmount))) revert TransferFailed();
         IERC20(tokenAddr).approve(swapRouter, tokenAmount);
 
         ISwapRouter.ExactInputSingleParams memory params = ISwapRouter
             .ExactInputSingleParams({
                 tokenIn: tokenAddr,
-                tokenOut: WETH,
+                tokenOut: quoteToken,
                 fee: POOL_FEE,
                 recipient: address(this),
                 deadline: block.timestamp + 300,
@@ -918,20 +1094,24 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
                 sqrtPriceLimitX96: 0
             });
 
-        // The V3 router returns WETH for token->WETH swaps; unwrap it here.
-        uint256 wethOut = ISwapRouter(swapRouter).exactInputSingle{value: 0}(params);
-        require(wethOut > 0, "swap zero");
-        IWETH(WETH).withdraw(wethOut);
+        uint256 quoteOut = ISwapRouter(swapRouter).exactInputSingle{value: 0}(params);
+                if (!(quoteOut > 0)) revert SwapZero();
 
-        uint256 fee = (wethOut * _effectiveFeeBps(tokenAddr, msg.sender, false)) /
+        uint256 fee = (quoteOut * _effectiveFeeBps(tokenAddr, msg.sender, false)) /
             BPS_DENOMINATOR;
-        uint256 netEth = wethOut - fee;
-        require(netEth >= minEthOut, "slippage: minEthOut");
+        uint256 netQuote = quoteOut - fee;
+                if (!(netQuote >= minQuoteOut)) revert Slippage();
 
-        _distributeFee(tokenAddr, fee);
-        _safeTransferETH(msg.sender, netEth);
+        _distributeFee(tokenAddr, quoteToken, fee);
 
-        emit V3Sell(tokenAddr, msg.sender, tokenAmount, netEth);
+        if (quoteToken == WETH) {
+            IWETH(WETH).withdraw(netQuote);
+            _safeTransferETH(msg.sender, netQuote);
+        } else {
+                        if (!(IERC20(quoteToken).transfer(msg.sender, netQuote))) revert QuoteTransferFailed();
+        }
+
+        emit Sell(tokenAddr, msg.sender, tokenAmount, netQuote);
     }
 
     /// @notice True if account pays base fee (not snipe tax) on buys for this family.
@@ -978,52 +1158,69 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
 
     function _safeTransferETH(address to, uint256 amount) internal {
         (bool ok, ) = to.call{value: amount}("");
-        require(ok, "ETH transfer failed");
+                if (!(ok)) revert EthTransferFailed();
     }
 
-    /// @notice Push accrued platform fees to the immutable treasury.
+    function _safeTransferToken(address token, address to, uint256 amount) internal {
+        if (token == WETH) {
+            _safeTransferETH(to, amount);
+        } else {
+                        if (!(IERC20(token).transfer(to, amount))) revert TokenTransferFailed();
+        }
+    }
+
+    /// @notice Push accrued ETH platform fees to the immutable treasury.
     function claimFee() external nonReentrant {
         address to = platformFeeRecipient;
         uint256 feeAmount = totalFee;
-        require(feeAmount > 0, "no fees");
+                if (!(feeAmount > 0)) revert NoFees();
         totalFee = 0;
         _safeTransferETH(to, feeAmount);
         emit ClaimedFee(feeAmount);
     }
 
+    /// @notice Push accrued non-ETH platform fees for a specific quote token to the treasury.
+    function claimPlatformFee(address quoteToken) external nonReentrant {
+        uint256 feeAmount = platformFeeByToken[quoteToken];
+                if (!(feeAmount > 0)) revert NoFees();
+        platformFeeByToken[quoteToken] = 0;
+                if (!(IERC20(quoteToken).transfer(platformFeeRecipient, feeAmount))) revert TokenTransferFailed();
+        emit ClaimedPlatformFee(quoteToken, feeAmount);
+    }
+
     /// @notice Current head claims accrued creator share.
     function claimCreatorFees(address tokenAddr) external nonReentrant {
         TokenInfo storage info = tokens[tokenAddr];
-        require(info.tokenAddress != address(0), "Invalid token");
-        require(!feesFrozen(tokenAddr), "in succession: fees to vault");
+                if (!(info.tokenAddress != address(0))) revert InvalidToken();
+                if (!(!feesFrozen(tokenAddr))) revert FeesFrozen();
         address recipient = info.feeRecipient;
-        require(msg.sender == recipient, "not head");
+                if (!(msg.sender == recipient)) revert NotHead();
 
         uint256 amount = creatorFees[tokenAddr];
-        require(amount > 0, "no fees");
+                if (!(amount > 0)) revert NoFees();
         creatorFees[tokenAddr] = 0;
-        totalCreatorFees -= amount;
+        if (info.quoteToken == WETH) totalCreatorFees -= amount;
 
         if (successionModule != address(0)) {
             IFamilySuccession(successionModule).noteHeadAction(tokenAddr);
         }
 
-        _safeTransferETH(recipient, amount);
+        _safeTransferToken(info.quoteToken, recipient, amount);
         emit ClaimedCreatorFee(tokenAddr, recipient, amount);
     }
 
     /// @notice Flush pending creator fees into the FamilyVault during succession.
     function flushCreatorFeesToVault(address tokenAddr) external nonReentrant {
-        require(feesFrozen(tokenAddr), "not in succession");
+                if (!(feesFrozen(tokenAddr))) revert NotInSuccession();
         TokenInfo storage info = tokens[tokenAddr];
-        require(info.tokenAddress != address(0), "Invalid token");
+                if (!(info.tokenAddress != address(0))) revert InvalidToken();
         address vault = info.familyVault;
-        require(vault != address(0), "no vault");
+                if (!(vault != address(0))) revert NoVault();
         uint256 amount = creatorFees[tokenAddr];
-        require(amount > 0, "no fees");
+                if (!(amount > 0)) revert NoFees();
         creatorFees[tokenAddr] = 0;
-        totalCreatorFees -= amount;
-        _safeTransferETH(vault, amount);
+        if (info.quoteToken == WETH) totalCreatorFees -= amount;
+        _safeTransferToken(info.quoteToken, vault, amount);
         emit ClaimedCreatorFee(tokenAddr, vault, amount);
     }
 
@@ -1045,16 +1242,14 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         onlyOwner
         nonReentrant
     {
-        require(to != address(0), "zero addr");
-        require(amount > 0, "amount=0");
+                if (!(to != address(0))) revert ZeroAddr();
+                if (!(amount > 0)) revert AmountZero();
         if (token == address(0)) {
-            require(
-                address(this).balance >= lockedEth() + amount,
-                "touches reserves"
-            );
+                        if (!(
+                address(this).balance >= lockedEth() + amount)) revert TouchesReserves();
             _safeTransferETH(to, amount);
         } else {
-            require(IERC20(token).transfer(to, amount), "transfer failed");
+                        if (!(IERC20(token).transfer(to, amount))) revert TokenTransferFailed();
         }
         emit Swept(token, to, amount);
     }
