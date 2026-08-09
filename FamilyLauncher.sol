@@ -2,7 +2,7 @@
 pragma solidity ^0.8.28;
 
 /// @title FamilyLauncher — direct Uniswap V3 launcher for FamilyToken.
-/// @notice Mints 1B FamilyTokens, sends the user-chosen treasury (1-5%) to a FamilyVault,
+/// @notice Mints 1B FamilyTokens, sends the user-chosen treasury (5-10%) to a FamilyVault,
 ///         and launches the remainder directly into a locked Uniswap V3 (1% fee) pool at a
 ///         $30,000 USD starting market cap. An anti-snipe wrapper taxes early V3 buys/sells
 ///         (99% -> 1% over 60s) while the underlying liquidity lives on Uniswap V3.

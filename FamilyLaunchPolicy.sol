@@ -11,9 +11,9 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 contract FamilyLaunchPolicy is Ownable {
     /// @notice Flat fee charged on every launch (wei ETH or quote units on Arc).
     uint256 public launchFee;
-    /// @notice Min endowment of total supply in bps (100 = 1%).
+    /// @notice Min endowment of total supply in bps (500 = 5%).
     uint16 public minTreasuryBps;
-    /// @notice Max endowment of total supply in bps (500 = 5%).
+    /// @notice Max endowment of total supply in bps (1000 = 10%).
     uint16 public maxTreasuryBps;
 
     uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -22,8 +22,8 @@ contract FamilyLaunchPolicy is Ownable {
     event TreasuryBoundsUpdated(uint16 minBps, uint16 maxBps);
 
     /// @param _launchFee Initial fee (e.g. 0.0005 ether or 1_250_000 USDC-6).
-    /// @param _minTreasuryBps e.g. 100 (1%).
-    /// @param _maxTreasuryBps e.g. 500 (5%).
+    /// @param _minTreasuryBps e.g. 500 (5%).
+    /// @param _maxTreasuryBps e.g. 1000 (10%).
     constructor(
         uint256 _launchFee,
         uint16 _minTreasuryBps,

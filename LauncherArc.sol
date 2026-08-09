@@ -170,7 +170,7 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
         uint256 rReserveUsdc;
         int256 rReserveToken;
         bool liquidityMigrated;
-        /// @notice Family endowment in basis points of total supply (100–500 = 1–5%).
+        /// @notice Family endowment in basis points of total supply (500–1000 = 5–10%).
         uint16 treasuryBps;
         /// @notice If true, creator fee share is sent to familyVault (not claimable by head).
         bool feesToVault;
@@ -329,7 +329,7 @@ contract LauncherArcFactory is Ownable, ReentrancyGuard {
     }
 
     /// @dev Launch with fixed 1B supply (Pump.fun-style). No mint after creation.
-    ///      ~793.1M sellable on curve; ~206.9M for LP + Family endowment (1–5%).
+    ///      ~793.1M sellable on curve; ~206.9M for LP + Family endowment (5–10%).
     /// @param usdcAmount Optional initial buy (does not include launchFee from policy).
     /// @param feeRecipient Head / succession recipient (0 = msg.sender). Used for claims when fees not to vault.
     /// @param totalSupply_ Pass 0 for 1B.
