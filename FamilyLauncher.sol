@@ -676,6 +676,8 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     /// @param snipeExemptA Optional team wallet: pays base fee on buys during snipe window.
     /// @param snipeExemptB Optional second team wallet.
     /// @param quoteToken Quote asset for the V3 pool (must be allowlisted).
+    /// @param quoteIn Optional dev-buy amount in the quote token. For WETH this must match
+    ///        msg.value minus the launch fee; for ERC20 quotes it is pulled from the caller.
     function launchFamily(
         string memory _name,
         string memory _symbol,
@@ -687,7 +689,8 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         uint256 minTokensOut,
         address snipeExemptA,
         address snipeExemptB,
-        address quoteToken
+        address quoteToken,
+        uint256 quoteIn
     ) external payable nonReentrant whenNotPaused {
                 if (!(launchPolicy != address(0))) revert NoLaunchPolicy();
                 if (!(vaultFactory != address(0))) revert NoVaultFactory();
@@ -704,10 +707,15 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         uint256 treasuryTokens = (supply * uint256(treasuryBps)) / BPS_DENOMINATOR;
 
         totalFee += fee;
-        uint256 buyValue = msg.value - fee;
-        // ETH-only dev buy for now; ERC20 quote launches start with no dev buy.
-        if (quoteToken != WETH) {
-                        if (!(buyValue == 0)) revert EthDevBuyOnlyWeth();
+
+        // Validate launch fee + optional dev-buy value for the selected quote pair.
+        uint256 buyValue;
+        if (quoteToken == WETH) {
+            if (!(msg.value == fee + quoteIn)) revert EthMismatch();
+            buyValue = quoteIn;
+        } else {
+            if (!(msg.value == fee)) revert EthMismatch();
+            buyValue = quoteIn;
         }
 
         FamilyToken token = new FamilyToken{salt: salt}(_name, _symbol, supply);
@@ -772,7 +780,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
 
         // Optional dev buy against the new V3 pool.
         if (buyValue > 0) {
-            uint256 tokensOut = _devBuy(tokenAddr, buyValue, minTokensOut);
+            uint256 tokensOut = _devBuy(tokenAddr, quoteToken, buyValue, minTokensOut);
             emit Buy(tokenAddr, msg.sender, buyValue, tokensOut);
         }
 
@@ -994,20 +1002,29 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
 
     function _devBuy(
         address tokenAddr,
-        uint256 ethAmount,
+        address quoteToken,
+        uint256 quoteAmount,
         uint256 minTokensOut
     ) internal returns (uint256 tokensOut) {
-        IWETH(WETH).deposit{value: ethAmount}();
-        IWETH(WETH).approve(swapRouter, ethAmount);
+        if (quoteToken == WETH) {
+            // Native-ETH quote: wrap the dev-buy amount and approve the router.
+            IWETH(WETH).deposit{value: quoteAmount}();
+            IWETH(WETH).approve(swapRouter, quoteAmount);
+        } else {
+            // ERC-20 quote: pull the dev-buy amount from the creator.
+            if (!IERC20(quoteToken).transferFrom(msg.sender, address(this), quoteAmount))
+                revert QuoteTransferFailed();
+            IERC20(quoteToken).approve(swapRouter, quoteAmount);
+        }
 
         ISwapRouter.ExactInputSingleParams memory params = ISwapRouter
             .ExactInputSingleParams({
-                tokenIn: WETH,
+                tokenIn: quoteToken,
                 tokenOut: tokenAddr,
                 fee: POOL_FEE,
                 recipient: msg.sender,
                 deadline: block.timestamp + 300,
-                amountIn: ethAmount,
+                amountIn: quoteAmount,
                 amountOutMinimum: minTokensOut,
                 sqrtPriceLimitX96: 0
             });
@@ -1042,7 +1059,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
                         if (!(netEth > 0)) revert FeeExceedsPayment();
 
             _distributeFee(tokenAddr, WETH, fee);
-            tokensOut = _devBuy(tokenAddr, netEth, minTokensOut);
+            tokensOut = _devBuy(tokenAddr, WETH, netEth, minTokensOut);
             emit Buy(tokenAddr, msg.sender, msg.value, tokensOut);
         } else {
                         if (!(msg.value == 0)) revert DoNotSendEth();
