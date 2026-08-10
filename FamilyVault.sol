@@ -36,15 +36,19 @@ contract FamilyVault is ReentrancyGuard, IERC721Receiver {
     /// @notice Succession head (display / product). Cannot move funds.
     address public head;
 
-    /// @notice Governance contract authorized to move assets. Set once by founder/head;
-    ///         rotatable by the current controller (governance migration).
+    /// @notice Governance contract authorized to move assets. Set by founder/head via
+    ///         two-step acceptance; rotatable by the current controller (governance migration).
     address public controller;
+    /// @notice Controller nominee awaiting acceptance. Founder/head can cancel/replace.
+    address public pendingController;
 
     // ─── Events ──────────────────────────────────────────────────────────────
     event EndowmentReceived(uint256 amount);
     event QuoteReceived(address indexed from, uint256 amount);
     event NativeReceived(address indexed from, uint256 amount);
     event HeadUpdated(address indexed oldHead, address indexed newHead);
+    event ControllerNominated(address indexed nominee);
+    event ControllerNominationCancelled(address indexed nominee);
     event ControllerSet(address indexed controller);
     event ControllerRotated(address indexed oldController, address indexed newController);
     event AssetSent(address indexed token, address indexed to, uint256 amount);
@@ -96,14 +100,33 @@ contract FamilyVault is ReentrancyGuard, IERC721Receiver {
 
     // ─── Controller wiring ───────────────────────────────────────────────────
 
-    /// @notice One-time: attach the governance contract. Until then the vault is frozen.
+    /// @notice Step 1: nominate a governance contract. Until accepted the vault is frozen.
+    ///         Founder or head may replace/cancel the nomination while pending.
     function setController(address governance) external {
         require(msg.sender == founder || msg.sender == head, "only founder/head");
         require(controller == address(0), "controller set");
         require(governance != address(0), "gov=0");
         require(governance.code.length > 0, "not contract");
-        controller = governance;
-        emit ControllerSet(governance);
+        pendingController = governance;
+        emit ControllerNominated(governance);
+    }
+
+    /// @notice Step 2: the nominated governance contract accepts control.
+    function acceptController() external {
+        require(msg.sender == pendingController, "not nominee");
+        require(controller == address(0), "controller set");
+        controller = pendingController;
+        pendingController = address(0);
+        emit ControllerSet(controller);
+    }
+
+    /// @notice Founder/head can cancel a pending nomination (wrong address, etc.).
+    function cancelPendingController() external {
+        require(msg.sender == founder || msg.sender == head, "only founder/head");
+        require(pendingController != address(0), "no nominee");
+        address nominee = pendingController;
+        pendingController = address(0);
+        emit ControllerNominationCancelled(nominee);
     }
 
     /// @notice Migrate to a new governance contract. Only the current controller —

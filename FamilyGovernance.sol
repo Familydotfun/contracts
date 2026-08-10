@@ -7,6 +7,7 @@ interface IFamilyVaultGov {
     function sendETH(address to, uint256 amount) external;
     function sendToken(address token, address to, uint256 amount) external;
     function sendNFT(address nft, address to, uint256 tokenId) external;
+    function acceptController() external;
     function rotateController(address newGovernance) external;
 }
 
@@ -100,6 +101,12 @@ contract FamilyGovernance is ReentrancyGuard {
         emit MultisigUpdated(signers, threshold);
     }
 
+    /// @notice One-time: accept control of the FamilyVault after the founder/head
+    ///         nominated this governance contract. Any initial signer can trigger it.
+    function acceptVaultControl() external onlySigner {
+        vault.acceptController();
+    }
+
     // ─── Proposals (council only) ────────────────────────────────────────────
 
     function proposeTransferETH(address to, uint256 amount, bytes32 voteRef)
@@ -160,6 +167,7 @@ contract FamilyGovernance is ReentrancyGuard {
         internal
         returns (uint256 execId)
     {
+        require(voteRef != bytes32(0), "voteRef required");
         execId = nextExecId++;
         executions[execId] = ExecProposal({
             proposer: msg.sender,
@@ -276,8 +284,8 @@ contract FamilyGovernance is ReentrancyGuard {
     // ─── Internal ────────────────────────────────────────────────────────────
 
     function _validateMultisig(address[] memory signers, uint256 threshold) internal pure {
-        require(signers.length > 0, "no signers");
-        require(threshold > 0 && threshold <= signers.length, "bad threshold");
+        require(signers.length >= 2, "need 2+ signers");
+        require(threshold >= 2 && threshold <= signers.length, "threshold 2..n");
         for (uint256 i = 0; i < signers.length; i++) {
             require(signers[i] != address(0), "signer=0");
             for (uint256 j = i + 1; j < signers.length; j++) {

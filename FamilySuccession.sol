@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 /// @notice Minimal launcher surface required by the succession module.
@@ -21,7 +22,7 @@ interface ILauncherForSuccession {
  *
  * Reason codes: 0=none 1=abandonment 2=abdication 3=betrayal 4=petition
  */
-contract FamilySuccession is Ownable, ReentrancyGuard {
+contract FamilySuccession is Ownable2Step, ReentrancyGuard {
     ILauncherForSuccession public launcher;
 
     /// @notice Head must act within this window or anyone can open succession (seconds).
@@ -187,15 +188,21 @@ contract FamilySuccession is Ownable, ReentrancyGuard {
         address head = launcher.headOf(token);
         require(head != address(0), "unknown token");
         require(newHead != address(0), "zero addr");
-        bool auth = _isController() || msg.sender == head;
+        bool isCtrl = _isController();
+        bool auth = isCtrl || msg.sender == head;
         require(auth, "not authorized");
-        if (msg.sender == head && !_isController()) {
+        if (msg.sender == head && !isCtrl) {
             require(!feesFrozen[token], "in succession");
         }
+
         uint8 reason = feesFrozen[token] ? successionReason[token] : 2;
-        if (!feesFrozen[token]) {
-            lastHeadAction[token] = uint64(block.timestamp);
+        // Controller installing a new head during an active succession closes it:
+        // fees were already routed to the Family Vault, so the new head unfreezes them.
+        if (isCtrl && feesFrozen[token]) {
+            feesFrozen[token] = false;
+            emit FeesFrozen(token, false);
         }
+        lastHeadAction[token] = uint64(block.timestamp);
         launcher.applySuccessionHead(token, newHead);
         emit FeeRecipientUpdated(token, head, newHead, reason);
     }

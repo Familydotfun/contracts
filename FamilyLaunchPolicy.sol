@@ -2,13 +2,14 @@
 pragma solidity ^0.8.28;
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 /**
  * @title FamilyLaunchPolicy
  * @notice Swappable launch economics: flat launch fee + endowment (treasury) bounds.
  * @dev Owner can retune without redeploying factories. Launcher reads via interface.
  */
-contract FamilyLaunchPolicy is Ownable {
+contract FamilyLaunchPolicy is Ownable2Step {
     /// @notice Flat fee charged on every launch (wei ETH or quote units on Arc).
     uint256 public launchFee;
     /// @notice Min endowment of total supply in bps (500 = 5%).

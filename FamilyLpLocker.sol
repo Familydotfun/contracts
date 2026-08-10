@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
 
@@ -35,7 +36,7 @@ interface IFamilySuccessionFees {
 /// @notice DEX fees: 40% Family Vault / 30% protocol / 30% creator (head).
 /// @dev Collect only splits the delta from this collect — never the full locker balance
 ///      (avoids cross-family WETH contamination when many positions share a token).
-contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
+contract FamilyLpLocker is Ownable2Step, ReentrancyGuard, IERC721Receiver {
     uint256 public constant LOCK_DURATION = 3650 days; // ~10 years
     uint256 public constant VAULT_FEE_SHARE_BPS = 4000;
     uint256 public constant PROTOCOL_FEE_SHARE_BPS = 3000;
@@ -137,10 +138,7 @@ contract FamilyLpLocker is Ownable, ReentrancyGuard, IERC721Receiver {
         require(familyToken != address(0), "token=0");
         require(!positions[familyToken].active, "locked");
         require(feeRecipient != address(0), "head=0");
-        // Mock NPM may not implement ownerOf — skip strict check if call fails
-        try positionManager.ownerOf(tokenId) returns (address own) {
-            require(own == address(this), "nft not here");
-        } catch {}
+        require(positionManager.ownerOf(tokenId) == address(this), "nft not here");
 
         uint64 unlockTime = uint64(block.timestamp + LOCK_DURATION);
         positions[familyToken] = PositionRecord({

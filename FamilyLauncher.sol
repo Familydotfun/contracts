@@ -9,6 +9,7 @@ pragma solidity ^0.8.28;
 /// @dev Owner is expected to be a Safe multisig behind a TimelockController.
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
@@ -90,12 +91,13 @@ interface INonfungiblePositionManager {
 }
 
 interface ISwapRouter {
+    // Robinhood Chain's SwapRouter02 omits the deadline field; match it so the
+    // encoded calldata lines up with the deployed router.
     struct ExactInputSingleParams {
         address tokenIn;
         address tokenOut;
         uint24 fee;
         address recipient;
-        uint256 deadline;
         uint256 amountIn;
         uint256 amountOutMinimum;
         uint160 sqrtPriceLimitX96;
@@ -165,7 +167,6 @@ error NoLaunchPolicy();
 error NoVaultFactory();
 error QuoteNotAllowed();
 error LaunchFeeInsufficient();
-error EthDevBuyOnlyWeth();
 error TokenMustBeBaba();
 error EndowmentTransferFailed();
 error NoTokensForLp();
@@ -267,7 +268,7 @@ contract FamilyToken {
 /// @notice Creates tokens and launches them directly into a locked Uniswap V3 pool.
 /// @dev Trading fee wrapper tax is 1% base, 99% at launch decaying to 1% over 60s.
 ///      The underlying Uniswap V3 pool fee is a separate 1% that accrues to the LP NFT.
-contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
+contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
     struct TokenInfo {
         address creator;
         address feeRecipient;
@@ -403,6 +404,8 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     event LpLockerUpdated(address indexed locker);
     event DexInfraUpdated(address positionManager, address swapRouter, address factoryV3);
     event Swept(address token, address indexed to, uint256 amount);
+    event FeeRateUpdated(uint256 value);
+    event CreatorFeeShareUpdated(uint256 value);
 
     /// @param _positionManager Uniswap V3 NonfungiblePositionManager (or mock)
     /// @param _swapRouter Uniswap V3 SwapRouter (or mock)
@@ -502,11 +505,13 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
     function updateFeeRate(uint256 value) external onlyOwner {
                 if (!(value <= MAX_TRADE_FEE_BPS)) revert FeeTooHigh();
         TRADE_FEE_BPS = value;
+        emit FeeRateUpdated(value);
     }
 
     function updateCreatorFeeShare(uint256 value) external onlyOwner {
                 if (!(value <= BPS_DENOMINATOR)) revert ShareTooHigh();
         CREATOR_FEE_SHARE_BPS = value;
+        emit CreatorFeeShareUpdated(value);
     }
 
     // ─── Views ───────────────────────────────────────────────────────────────
@@ -724,7 +729,7 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         // Enable trading immediately.
         token.enableTrading();
 
-        // Create the canonical V3 pool at the $30k USD starting market cap and add
+        // Create the canonical V3 pool at the quote-token target reserve price and add
         // the remaining tokens as single-sided liquidity.
         (address pool, uint256 positionTokenId, , ) = _launchV3Liquidity(
             tokenAddr,
@@ -779,6 +784,17 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
 
     event EndowmentSettled(address indexed token, address indexed vault, uint256 amount);
     event EndowmentPending(address indexed token, address indexed vault, uint256 amount);
+
+    /// @notice Retry settling an endowment that the vault initially refused.
+    function settleEndowment(address tokenAddr) external nonReentrant {
+        uint256 amount = pendingEndowment[tokenAddr];
+        if (!(amount > 0)) revert AmountZero();
+        address vault = tokens[tokenAddr].familyVault;
+        if (!(vault != address(0))) revert NoVault();
+        IFamilyVault(vault).receiveEndowment(amount);
+        pendingEndowment[tokenAddr] = 0;
+        emit EndowmentSettled(tokenAddr, vault, amount);
+    }
 
     /// @dev Create or reuse the canonical V3 pool, verify/start the target price,
     ///      add single-sided token liquidity, and lock the LP NFT.
@@ -978,30 +994,30 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
         uint256 quoteAmount,
         uint256 minTokensOut
     ) internal returns (uint256 tokensOut) {
-        if (quoteToken == WETH) {
-            // Native-ETH quote: wrap the dev-buy amount and approve the router.
-            IWETH(WETH).deposit{value: quoteAmount}();
-            IWETH(WETH).approve(swapRouter, quoteAmount);
-        } else {
-            // ERC-20 quote: pull the dev-buy amount from the creator.
-            if (!IERC20(quoteToken).transferFrom(msg.sender, address(this), quoteAmount))
-                revert QuoteTransferFailed();
-            IERC20(quoteToken).approve(swapRouter, quoteAmount);
-        }
-
         ISwapRouter.ExactInputSingleParams memory params = ISwapRouter
             .ExactInputSingleParams({
                 tokenIn: quoteToken,
                 tokenOut: tokenAddr,
                 fee: POOL_FEE,
                 recipient: msg.sender,
-                deadline: block.timestamp + 300,
                 amountIn: quoteAmount,
                 amountOutMinimum: minTokensOut,
                 sqrtPriceLimitX96: 0
             });
 
-        tokensOut = ISwapRouter(swapRouter).exactInputSingle{value: 0}(params);
+        if (quoteToken == WETH) {
+            // Native-ETH quote: send ETH with the router call. The router wraps
+            // it to WETH and pays the pool, so we never touch aeWETH approvals.
+            tokensOut = ISwapRouter(swapRouter).exactInputSingle{value: quoteAmount}(
+                params
+            );
+        } else {
+            // ERC-20 quote: pull the dev-buy amount from the creator and approve the router.
+            if (!IERC20(quoteToken).transferFrom(msg.sender, address(this), quoteAmount))
+                revert QuoteTransferFailed();
+            IERC20(quoteToken).approve(swapRouter, quoteAmount);
+            tokensOut = ISwapRouter(swapRouter).exactInputSingle{value: 0}(params);
+        }
                 if (!(tokensOut > 0)) revert DevBuyZero();
     }
 
@@ -1053,7 +1069,6 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
                     tokenOut: tokenAddr,
                     fee: POOL_FEE,
                     recipient: msg.sender,
-                    deadline: block.timestamp + 300,
                     amountIn: netQuote,
                     amountOutMinimum: minTokensOut,
                     sqrtPriceLimitX96: 0
@@ -1089,7 +1104,6 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
                 tokenOut: quoteToken,
                 fee: POOL_FEE,
                 recipient: address(this),
-                deadline: block.timestamp + 300,
                 amountIn: tokenAmount,
                 amountOutMinimum: 0,
                 sqrtPriceLimitX96: 0
@@ -1250,12 +1264,17 @@ contract FamilyLauncher is Ownable, ReentrancyGuard, Pausable {
                 address(this).balance >= lockedEth() + amount)) revert TouchesReserves();
             _safeTransferETH(to, amount);
         } else {
+            require(token != WETH, "sweep: weth reserve");
+            require(platformFeeByToken[token] == 0, "sweep: fee reserve");
                         if (!(IERC20(token).transfer(to, amount))) revert TokenTransferFailed();
         }
         emit Swept(token, to, amount);
     }
 
-    /// @notice Accept native ETH (WETH withdrawals, direct donations).
+    /// @notice Accept native ETH only from WETH9 (withdrawals). Direct donations are
+    ///         rejected so they cannot be swept as "stuck" ETH.
     /// @dev Must stay cheap: WETH9 uses .transfer() with only 2300 gas.
-    receive() external payable {}
+    receive() external payable {
+        require(msg.sender == WETH, "no donations");
+    }
 }
