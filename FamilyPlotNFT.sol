@@ -416,10 +416,13 @@ contract FamilyPlotNFT is
         if (size == MergeSize.Estate) return "Estate";
         if (size == MergeSize.GreatHouse) return "Great House";
         if (size == MergeSize.District) return "District";
+        if (size == MergeSize.Province) return "Province";
+        if (size == MergeSize.Domain) return "Domain";
+        if (size == MergeSize.Realm) return "Realm";
         return "";
     }
 
-    /// @notice Return the economic capacity of a token. Plot=1, Estate=4, GreatHouse=16, District=64.
+    /// @notice Return the economic capacity of a token. Plot=1, Estate=4, GreatHouse=16, District=64, Province=256, Domain=1,024, Realm=4,096.
     function capacityOf(uint256 tokenId) external view returns (uint256) {
         MergedPlot storage merged = mergedPlots[tokenId];
         if (merged.size != MergeSize.None) {

@@ -314,6 +314,9 @@ contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
         if (size == MergeSize.Estate) return (2, 2); // 4
         if (size == MergeSize.GreatHouse) return (4, 4); // 16
         if (size == MergeSize.District) return (8, 8); // 64
+        if (size == MergeSize.Province) return (16, 16); // 256
+        if (size == MergeSize.Domain) return (32, 32); // 1,024
+        if (size == MergeSize.Realm) return (64, 64); // 4,096
         return (0, 0);
     }
 

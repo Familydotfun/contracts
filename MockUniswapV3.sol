@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import "@openzeppelin/contracts/utils/math/Math.sol";
+
 /// @notice Minimal Uniswap V3–shaped stack for testnets (1% fee, mint, collect, swap).
 /// @dev Not bit-compatible with production Uniswap math; sufficient for Family graduation + UI.
 
@@ -138,7 +140,8 @@ contract MockV3Pool {
     /// @dev Return price token1/token0 scaled by 1e18 from the stored sqrtPriceX96.
     function _price() internal view returns (uint256) {
         uint256 sp = uint256(sqrtPriceX96);
-        uint256 p = (sp * sp) >> 192;
+        // price = (sqrtPriceX96^2 / 2^192); return price * 1e18 without overflowing.
+        uint256 p = Math.mulDiv(sp, sp * 1e18, 1 << 192);
         if (p == 0) return 1e18;
         return p;
     }

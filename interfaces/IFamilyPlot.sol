@@ -46,7 +46,10 @@ interface IFamilyPlot {
         None,
         Estate, // 4 plots (2x2)
         GreatHouse, // 16 plots (4x4)
-        District // 64 plots (8x8)
+        District, // 64 plots (8x8)
+        Province, // 256 plots (16x16)
+        Domain, // 1,024 plots (32x32)
+        Realm // 4,096 plots (64x64)
     }
 
     struct MergedPlot {
