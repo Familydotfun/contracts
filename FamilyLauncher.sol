@@ -313,10 +313,14 @@ contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
     /// @notice Share of the wrapper tax that goes to the creator (7000 = 70%).
     uint256 public CREATOR_FEE_SHARE_BPS;
     uint256 public constant BPS_DENOMINATOR = 10000;
+    /// @notice Share of the platform fee that funds Family Land rewards (2000 = 20%).
+    uint256 public constant LAND_REWARD_SHARE_BPS = 2000;
     /// @notice Accrued platform fee (wei) — only claimable to `platformFeeRecipient`.
     uint256 public totalFee;
     /// @notice Platform treasury multisig — set once at deploy, cannot be changed.
     address public immutable platformFeeRecipient;
+    /// @notice Family Land rewards contract that receives a share of ETH platform fees.
+    address public familyPlotRewards;
 
     /// @notice Fixed total supply: always 1B, 18 decimals.
     uint256 public constant DEFAULT_TOTAL_SUPPLY = 1_000_000_000 ether;
@@ -406,6 +410,7 @@ contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
     event Swept(address token, address indexed to, uint256 amount);
     event FeeRateUpdated(uint256 value);
     event CreatorFeeShareUpdated(uint256 value);
+    event FamilyPlotRewardsUpdated(address indexed rewards);
 
     /// @param _positionManager Uniswap V3 NonfungiblePositionManager (or mock)
     /// @param _swapRouter Uniswap V3 SwapRouter (or mock)
@@ -512,6 +517,11 @@ contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
                 if (!(value <= BPS_DENOMINATOR)) revert ShareTooHigh();
         CREATOR_FEE_SHARE_BPS = value;
         emit CreatorFeeShareUpdated(value);
+    }
+
+    function setFamilyPlotRewards(address rewards) external onlyOwner {
+        familyPlotRewards = rewards;
+        emit FamilyPlotRewardsUpdated(rewards);
     }
 
     // ─── Views ───────────────────────────────────────────────────────────────
@@ -634,6 +644,19 @@ contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
         }
         if (platformShare > 0) {
             if (isEthFee) {
+                // Route a share of ETH platform fees to Family Land rewards.
+                address rewards = familyPlotRewards;
+                if (rewards != address(0)) {
+                    uint256 rewardShare = (platformShare * LAND_REWARD_SHARE_BPS) / BPS_DENOMINATOR;
+                    if (rewardShare > 0) {
+                        platformShare -= rewardShare;
+                        (bool ok, ) = payable(rewards).call{value: rewardShare}("");
+                        if (!ok) {
+                            // If rewards contract fails, fall back to platform treasury.
+                            platformShare += rewardShare;
+                        }
+                    }
+                }
                 totalFee += platformShare;
             } else {
                 platformFeeByToken[feeToken] += platformShare;

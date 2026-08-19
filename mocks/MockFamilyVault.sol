@@ -14,4 +14,6 @@ contract MockFamilyVault {
     function setHead(address _head) external {
         head = _head;
     }
+
+    receive() external payable {}
 }

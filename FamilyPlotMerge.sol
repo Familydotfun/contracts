@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
+import {IERC1155} from "@openzeppelin/contracts/token/ERC1155/IERC1155.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
@@ -12,6 +14,7 @@ interface IFamilyPlotNFT is IFamilyPlot {
     function ownerOf(uint256 tokenId) external view returns (address);
     function burn(uint256 tokenId) external;
     function mintMerged(address to, MergedPlot calldata info) external returns (uint256);
+    function mintSplitChildren(address to, Plot[] calldata children) external returns (uint256[] memory);
     function isMerged(uint256 tokenId) external view returns (bool);
     function mergedPlotOf(uint256 tokenId) external view returns (MergedPlot memory);
     function predictTba(uint256 tokenId) external view returns (address);
@@ -25,9 +28,14 @@ interface IFamilyPlotTBA {
         returns (bytes memory result);
 }
 
-/// @title FamilyPlotMerge — merge adjacent Family City plots into larger estates.
-/// @notice Users can combine 4, 8, 16, 32, or 64 land plots into one merged NFT:
-///         Block (2×2), Strip (2×4), Estate (4×4), Compound (4×8), District (8×8).
+interface IFamilyPlotBinder {
+    function rebindToMerged(uint256[] calldata childTokenIds, uint256 mergedTokenId) external;
+    function rebindToChildren(uint256 mergedTokenId, uint256[] calldata childTokenIds) external;
+}
+
+/// @title FamilyPlotMerge — merge adjacent Family City plots into larger territories.
+/// @notice Users can combine plots into one merged NFT following the strict 4× hierarchy:
+///         Estate (2×2 = 4), Great House (4×4 = 16), District (8×8 = 64).
 ///
 ///         Merge flow:
 ///         1. User calls initiateMerge(tokenIds, size).
@@ -38,6 +46,11 @@ interface IFamilyPlotTBA {
 ///            - cancelMerge() to undo and reclaim child plots.
 ///         5. After 7 days anyone (typically a keeper) calls finalizeMerge() to
 ///            burn the child NFTs and make the merge permanent.
+///
+///         Split flow:
+///         1. Owner of a merged NFT calls split(parentTokenId).
+///         2. The merged TBA must be empty.
+///         3. The merged NFT is burned and the child plots are re-minted.
 contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
     // ─── Errors ──────────────────────────────────────────────────────────────
     error InvalidMergeSize();
@@ -52,13 +65,26 @@ contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
     error GracePeriodActive();
     error GracePeriodExpired();
     error InvalidChild();
-    error MergedTbaNotEmpty();
+    error NotMerged();
+    error TbaNotEmpty();
+    error TbaHoldsToken(address token);
+    error TbaHoldsNft(address token, uint256 tokenId);
+
+    /// @notice Token types used when checking that a TBA is empty before burn/split.
+    enum TokenKind { ERC20, ERC721, ERC1155 }
+
+    struct TokenCheck {
+        address token;
+        TokenKind kind;
+        uint256 id; // tokenId for ERC721/ERC1155; ignored for ERC20
+    }
 
     // ─── Constants ────────────────────────────────────────────────────────────
     uint256 public constant GRACE_PERIOD_SECONDS = 7 days;
 
     // ─── State ────────────────────────────────────────────────────────────────
     IFamilyPlotNFT public immutable plotNft;
+    IFamilyPlotBinder public binder;
 
     struct PendingMerge {
         address owner;
@@ -79,6 +105,12 @@ contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
     constructor(address _plotNft, address initialOwner) Ownable(initialOwner) {
         require(_plotNft != address(0), "FamilyPlotMerge: plotNft=0");
         plotNft = IFamilyPlotNFT(_plotNft);
+    }
+
+    // ─── Admin ────────────────────────────────────────────────────────────────
+    function setBinder(address _binder) external onlyOwner {
+        require(_binder != address(0), "FamilyPlotMerge: binder=0");
+        binder = IFamilyPlotBinder(_binder);
     }
 
     // ─── Merge lifecycle ──────────────────────────────────────────────────────
@@ -131,6 +163,11 @@ contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
         });
         mergedTokenId = plotNft.mintMerged(msg.sender, info);
 
+        // Rebind family binding from children to the merged territory if applicable.
+        if (address(binder) != address(0)) {
+            binder.rebindToMerged(tokenIds, mergedTokenId);
+        }
+
         // Record pending merge.
         mergeId = ++mergeCount;
         pendingMerges[mergeId] = PendingMerge({
@@ -169,16 +206,16 @@ contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
 
     /// @notice Cancel a pending merge during the grace period.
     ///         Burns the merged NFT and returns the child plots to the original owner.
-    function cancelMerge(uint256 mergeId) external {
+    /// @param tokens Token contracts/ids to verify are absent from the merged TBA.
+    function cancelMerge(uint256 mergeId, TokenCheck[] calldata tokens) external {
         PendingMerge storage merge = pendingMerges[mergeId];
         if (merge.owner == address(0)) revert MergeNotFound();
         if (merge.finalized) revert GracePeriodExpired();
         if (block.timestamp > merge.initiatedAt + GRACE_PERIOD_SECONDS) revert GracePeriodExpired();
         if (plotNft.ownerOf(merge.mergedTokenId) != msg.sender) revert NotMergedOwner();
 
-        // Optional safety: require the merged TBA to hold no ETH before cancellation.
-        address mergedTba = _tbaOf(merge.mergedTokenId);
-        if (mergedTba.balance > 0) revert MergedTbaNotEmpty();
+        // Require the merged TBA to be empty before burning the merged NFT.
+        _requireTbaEmpty(_tbaOf(merge.mergedTokenId), tokens);
 
         // Burn the merged NFT.
         plotNft.burn(merge.mergedTokenId);
@@ -211,6 +248,36 @@ contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
         }
     }
 
+    /// @notice Split a merged territory back into individual plots.
+    ///         The merged TBA must be empty. Burns the merged NFT and re-mints children.
+    /// @param tokens Token contracts/ids to verify are absent from the merged TBA.
+    function split(uint256 parentTokenId, TokenCheck[] calldata tokens) external returns (uint256[] memory newTokenIds) {
+        if (plotNft.ownerOf(parentTokenId) != msg.sender) revert NotPlotOwner();
+
+        MergedPlot memory parent = plotNft.mergedPlotOf(parentTokenId);
+        if (parent.size == MergeSize.None) revert NotMerged();
+
+        // Require the merged TBA to be empty so assets are not stranded.
+        _requireTbaEmpty(_tbaOf(parentTokenId), tokens);
+
+        // Reconstruct child plot data from the original (burned) token records.
+        Plot[] memory children = new Plot[](parent.childTokenIds.length);
+        for (uint256 i = 0; i < parent.childTokenIds.length; i++) {
+            children[i] = plotNft.plots(parent.childTokenIds[i]);
+        }
+
+        // Burn merged NFT and re-mint children with new tokenIds.
+        plotNft.burn(parentTokenId);
+        newTokenIds = plotNft.mintSplitChildren(msg.sender, children);
+
+        // Rebind family binding from merged territory to the first child plot.
+        if (address(binder) != address(0)) {
+            binder.rebindToChildren(parentTokenId, newTokenIds);
+        }
+
+        emit PlotsSplit(parentTokenId, msg.sender, parent.size, newTokenIds);
+    }
+
     // ─── Views ────────────────────────────────────────────────────────────────
     function canFinalize(uint256 mergeId) external view returns (bool) {
         PendingMerge storage merge = pendingMerges[mergeId];
@@ -222,12 +289,30 @@ contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
         return plotNft.predictTba(tokenId);
     }
 
+    /// @notice Verify a TBA holds no ETH, ERC-20, ERC-721 or ERC-1155 assets.
+    /// @dev The caller supplies the token list because a contract cannot enumerate
+    ///      unknown tokens held by an address.
+    function _requireTbaEmpty(address tba, TokenCheck[] calldata tokens) internal view {
+        if (tba.balance > 0) revert TbaNotEmpty();
+
+        for (uint256 i = 0; i < tokens.length; i++) {
+            TokenCheck memory check = tokens[i];
+            if (check.kind == TokenKind.ERC20) {
+                if (IERC20(check.token).balanceOf(tba) > 0) revert TbaHoldsToken(check.token);
+            } else if (check.kind == TokenKind.ERC721) {
+                try IERC721(check.token).ownerOf(check.id) returns (address owner) {
+                    if (owner == tba) revert TbaHoldsNft(check.token, check.id);
+                } catch {}
+            } else if (check.kind == TokenKind.ERC1155) {
+                if (IERC1155(check.token).balanceOf(tba, check.id) > 0) revert TbaHoldsToken(check.token);
+            }
+        }
+    }
+
     // ─── Helpers ──────────────────────────────────────────────────────────────
     function _dimensionsOf(MergeSize size) internal pure returns (uint8 width, uint8 height) {
-        if (size == MergeSize.Block) return (2, 2); // 4
-        if (size == MergeSize.Strip) return (2, 4); // 8
-        if (size == MergeSize.Estate) return (4, 4); // 16
-        if (size == MergeSize.Compound) return (4, 8); // 32
+        if (size == MergeSize.Estate) return (2, 2); // 4
+        if (size == MergeSize.GreatHouse) return (4, 4); // 16
         if (size == MergeSize.District) return (8, 8); // 64
         return (0, 0);
     }

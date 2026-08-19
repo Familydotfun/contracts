@@ -44,10 +44,8 @@ interface IFamilyPlot {
 
     enum MergeSize {
         None,
-        Block, // 4 plots (2x2)
-        Strip, // 8 plots (2x4)
-        Estate, // 16 plots (4x4)
-        Compound, // 32 plots (4x8)
+        Estate, // 4 plots (2x2)
+        GreatHouse, // 16 plots (4x4)
         District // 64 plots (8x8)
     }
 
@@ -98,6 +96,12 @@ interface IFamilyPlot {
         MergeSize size,
         uint8 width,
         uint8 height,
+        uint256[] childTokenIds
+    );
+    event PlotsSplit(
+        uint256 indexed parentTokenId,
+        address indexed owner,
+        MergeSize size,
         uint256[] childTokenIds
     );
     event ProceedsWithdrawn(address indexed to, uint256 amount);

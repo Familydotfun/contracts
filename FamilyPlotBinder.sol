@@ -7,10 +7,11 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 import {IFamilyPlot} from "./interfaces/IFamilyPlot.sol";
 
-/// @title FamilyPlotBinder — on-chain binding of plot NFTs to FamilyTokens.
-/// @notice A family head buys a plot NFT and binds it to their family token here.
-///         Binding is required before the family emblem can be displayed on the
-///         city map. Rebinding is allowed only after unbinding.
+/// @title FamilyPlotBinder — on-chain binding of plot/territory NFTs to FamilyTokens.
+/// @notice A family head buys a plot or merged territory NFT and binds it to their
+///         family token here. Binding is required before the family emblem can be
+///         displayed on the city map. Rebinding is allowed only after unbinding,
+///         or via the authorized merger contract during merge/split.
 interface IFamilyLauncherMinimal {
     function tokens(address token) external view returns (TokenInfo memory);
 
@@ -35,6 +36,15 @@ interface IFamilyVaultMinimal {
     function familyToken() external view returns (address);
 }
 
+interface IFamilyPlotNFTMinimal {
+    function capacityOf(uint256 tokenId) external view returns (uint256);
+    function ownerOf(uint256 tokenId) external view returns (address);
+}
+
+interface IFamilyPlotRewards {
+    function updateCapacity(address familyToken, uint256 newCapacity) external;
+}
+
 contract FamilyPlotBinder is IFamilyPlot, Ownable2Step {
     // ─── Errors ──────────────────────────────────────────────────────────────
     error NotPlotOwner();
@@ -43,16 +53,22 @@ contract FamilyPlotBinder is IFamilyPlot, Ownable2Step {
     error NotBound();
     error FamilyTokenMismatch();
     error PlotContractMismatch();
+    error NotMerger();
+    error ChildrenBoundToDifferentFamilies();
 
     // ─── State ────────────────────────────────────────────────────────────────
     /// @notice Plot NFT contract allowed to bind here.
     address public immutable plotNft;
     /// @notice FamilyLauncher used to resolve family vaults/heads.
     address public immutable familyLauncher;
+    /// @notice Authorized merger contract that can rebind during merge/split.
+    address public merger;
+    /// @notice Reward contract that tracks capacity for fee sharing.
+    address public rewards;
 
     /// @notice tokenId => bound family token + metadata.
     mapping(uint256 => BoundPlot) public bindings;
-    /// @notice familyToken => tokenId (one active plot per family).
+    /// @notice familyToken => tokenId (one active territory per family).
     mapping(address => uint256) public familyPlot;
 
     // ─── Constructor ──────────────────────────────────────────────────────────
@@ -61,6 +77,15 @@ contract FamilyPlotBinder is IFamilyPlot, Ownable2Step {
         require(_familyLauncher != address(0), "FamilyPlotBinder: launcher=0");
         plotNft = _plotNft;
         familyLauncher = _familyLauncher;
+    }
+
+    // ─── Admin ────────────────────────────────────────────────────────────────
+    function setMerger(address _merger) external onlyOwner {
+        merger = _merger;
+    }
+
+    function setRewards(address _rewards) external onlyOwner {
+        rewards = _rewards;
     }
 
     // ─── Binding ──────────────────────────────────────────────────────────────
@@ -82,6 +107,8 @@ contract FamilyPlotBinder is IFamilyPlot, Ownable2Step {
         });
         familyPlot[familyToken] = tokenId;
 
+        _syncCapacity(familyToken);
+
         emit PlotBound(tokenId, familyToken, msg.sender, uint64(block.timestamp));
     }
 
@@ -93,23 +120,98 @@ contract FamilyPlotBinder is IFamilyPlot, Ownable2Step {
         address head = _getHead(binding.familyToken);
         if (head != msg.sender) revert NotFamilyHead();
 
-        delete familyPlot[binding.familyToken];
+        address familyToken = binding.familyToken;
+        delete familyPlot[familyToken];
         delete bindings[tokenId];
 
-        emit PlotUnbound(tokenId, binding.familyToken, msg.sender, uint64(block.timestamp));
+        _syncCapacity(familyToken);
+
+        emit PlotUnbound(tokenId, familyToken, msg.sender, uint64(block.timestamp));
     }
 
-    /// @notice Read the family token bound to a plot, or zero if unbound.
+    /// @notice Read the family token bound to a territory, or zero if unbound.
     function familyOf(uint256 tokenId) external view returns (address) {
         return bindings[tokenId].familyToken;
     }
 
-    /// @notice Read the plot bound to a family token, or zero if none.
+    /// @notice Read the territory bound to a family token, or zero if none.
     function plotOfFamily(address familyToken) external view returns (uint256) {
         return familyPlot[familyToken];
     }
 
+    // ─── Merge / split rebinding ──────────────────────────────────────────────
+    /// @notice Rebind child plots to a merged territory. Only the merger contract may call.
+    ///         All children must be bound to the same family.
+    function rebindToMerged(uint256[] calldata childTokenIds, uint256 mergedTokenId) external {
+        if (msg.sender != merger) revert NotMerger();
+        if (bindings[mergedTokenId].familyToken != address(0)) revert AlreadyBound();
+
+        address familyToken;
+        for (uint256 i = 0; i < childTokenIds.length; i++) {
+            BoundPlot memory binding = bindings[childTokenIds[i]];
+            if (binding.familyToken == address(0)) continue; // skip unbound children
+            if (familyToken == address(0)) {
+                familyToken = binding.familyToken;
+            } else if (binding.familyToken != familyToken) {
+                revert ChildrenBoundToDifferentFamilies();
+            }
+            delete familyPlot[binding.familyToken];
+            delete bindings[childTokenIds[i]];
+        }
+
+        if (familyToken == address(0)) return; // nothing to rebind
+
+        bindings[mergedTokenId] = BoundPlot({
+            familyToken: familyToken,
+            boundAt: uint64(block.timestamp),
+            boundBy: msg.sender
+        });
+        familyPlot[familyToken] = mergedTokenId;
+
+        _syncCapacity(familyToken);
+
+        emit PlotBound(mergedTokenId, familyToken, msg.sender, uint64(block.timestamp));
+    }
+
+    /// @notice Rebind a merged territory to its child plots. Only the merger contract may call.
+    function rebindToChildren(uint256 mergedTokenId, uint256[] calldata childTokenIds) external {
+        if (msg.sender != merger) revert NotMerger();
+
+        BoundPlot memory binding = bindings[mergedTokenId];
+        if (binding.familyToken == address(0)) return; // merged was unbound, children stay unbound
+
+        address familyToken = binding.familyToken;
+        delete familyPlot[familyToken];
+        delete bindings[mergedTokenId];
+
+        emit PlotUnbound(mergedTokenId, familyToken, msg.sender, uint64(block.timestamp));
+
+        // Bind the first child to the family. The family head can bind additional children later if desired.
+        if (childTokenIds.length > 0) {
+            uint256 childTokenId = childTokenIds[0];
+            bindings[childTokenId] = BoundPlot({
+                familyToken: familyToken,
+                boundAt: uint64(block.timestamp),
+                boundBy: msg.sender
+            });
+            familyPlot[familyToken] = childTokenId;
+
+            _syncCapacity(familyToken);
+
+            emit PlotBound(childTokenId, familyToken, msg.sender, uint64(block.timestamp));
+        } else {
+            _syncCapacity(familyToken);
+        }
+    }
+
     // ─── Helpers ──────────────────────────────────────────────────────────────
+    function _syncCapacity(address familyToken) internal {
+        if (rewards == address(0)) return;
+        uint256 tokenId = familyPlot[familyToken];
+        uint256 capacity = tokenId == 0 ? 0 : IFamilyPlotNFTMinimal(plotNft).capacityOf(tokenId);
+        IFamilyPlotRewards(rewards).updateCapacity(familyToken, capacity);
+    }
+
     function _getHead(address familyToken) internal view returns (address) {
         IFamilyLauncherMinimal.TokenInfo memory info = IFamilyLauncherMinimal(familyLauncher)
             .tokens(familyToken);

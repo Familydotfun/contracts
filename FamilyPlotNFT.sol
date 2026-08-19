@@ -246,6 +246,25 @@ contract FamilyPlotNFT is
         emit PlotsMerged(tokenId, to, info.size, info.width, info.height, info.childTokenIds);
     }
 
+    /// @notice Re-mint child plots during a split. Callable only by the merger contract.
+    function mintSplitChildren(
+        address to,
+        Plot[] calldata children
+    ) external returns (uint256[] memory tokenIds) {
+        if (msg.sender != merger) revert OnlyMerger();
+        uint256 n = children.length;
+        tokenIds = new uint256[](n);
+        for (uint256 i = 0; i < n; i++) {
+            Plot memory p = children[i];
+            if (plotMinted[p.x][p.y]) revert PlotAlreadyMinted();
+            uint256 tokenId = ++totalMinted;
+            plotMinted[p.x][p.y] = true;
+            plots[tokenId] = p;
+            _safeMint(to, tokenId);
+            tokenIds[i] = tokenId;
+        }
+    }
+
     /// @notice Check whether a token is a merged plot.
     function isMerged(uint256 tokenId) external view returns (bool) {
         return mergedPlots[tokenId].size != MergeSize.None;
@@ -256,9 +275,14 @@ contract FamilyPlotNFT is
         return mergedPlots[tokenId];
     }
 
-    /// @notice Burn a plot. Only the merger contract may call this (for merges).
+    /// @notice Burn a plot. Only the merger contract may call this (for merges/splits).
     function burn(uint256 tokenId) external {
         if (msg.sender != merger) revert OnlyMerger();
+        // For individual plots, free the coordinate so it can be re-minted on split.
+        if (mergedPlots[tokenId].size == MergeSize.None) {
+            Plot storage p = plots[tokenId];
+            delete plotMinted[p.x][p.y];
+        }
         _burn(tokenId);
     }
 
@@ -389,12 +413,20 @@ contract FamilyPlotNFT is
     }
 
     function _mergeSizeName(MergeSize size) internal pure returns (string memory) {
-        if (size == MergeSize.Block) return "Block";
-        if (size == MergeSize.Strip) return "Strip";
         if (size == MergeSize.Estate) return "Estate";
-        if (size == MergeSize.Compound) return "Compound";
+        if (size == MergeSize.GreatHouse) return "Great House";
         if (size == MergeSize.District) return "District";
         return "";
+    }
+
+    /// @notice Return the economic capacity of a token. Plot=1, Estate=4, GreatHouse=16, District=64.
+    function capacityOf(uint256 tokenId) external view returns (uint256) {
+        MergedPlot storage merged = mergedPlots[tokenId];
+        if (merged.size != MergeSize.None) {
+            return uint256(merged.width) * uint256(merged.height);
+        }
+        if (_ownerOf(tokenId) != address(0)) return 1;
+        return 0;
     }
 
     // ─── Overrides ────────────────────────────────────────────────────────────

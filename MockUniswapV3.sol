@@ -81,20 +81,26 @@ contract MockV3Pool {
     /// @notice Accrued fees owed to LPs (simplified global bucket).
     uint256 public fees0;
     uint256 public fees1;
+    /// @notice Stored sqrt price set by initialize; used when reserves are one-sided.
+    uint160 public sqrtPriceX96;
 
     constructor(address _t0, address _t1, uint24 _fee) {
         token0 = _t0;
         token1 = _t1;
         fee = _fee;
+        sqrtPriceX96 = uint160(1 << 96);
     }
 
-    function initialize(uint160) external {}
+    function initialize(uint160 _sqrtPriceX96) external {
+        if (_sqrtPriceX96 == 0) _sqrtPriceX96 = uint160(1 << 96);
+        sqrtPriceX96 = _sqrtPriceX96;
+    }
 
     function slot0()
         external
         view
         returns (
-            uint160 sqrtPriceX96,
+            uint160 _sqrtPriceX96,
             int24 tick,
             uint16,
             uint16,
@@ -103,12 +109,7 @@ contract MockV3Pool {
             bool
         )
     {
-        // Rough sqrt price from reserves (not exact Uniswap formula).
-        if (reserve0 == 0 || reserve1 == 0) {
-            return (1 << 96, 0, 0, 0, 0, 0, true);
-        }
-        // placeholder
-        return (1 << 96, 0, 0, 0, 0, 0, true);
+        return (sqrtPriceX96, 0, 0, 0, 0, 0, true);
     }
 
     function addLiquidity(uint256 amount0, uint256 amount1) external returns (uint128 liq) {
@@ -134,7 +135,16 @@ contract MockV3Pool {
         liquidity += liq;
     }
 
+    /// @dev Return price token1/token0 scaled by 1e18 from the stored sqrtPriceX96.
+    function _price() internal view returns (uint256) {
+        uint256 sp = uint256(sqrtPriceX96);
+        uint256 p = (sp * sp) >> 192;
+        if (p == 0) return 1e18;
+        return p;
+    }
+
     /// @dev Constant-product swap with `fee` in hundredths of a bip (10000 = 1%).
+    ///      Supports single-sided liquidity by pricing against sqrtPriceX96 when one reserve is empty.
     function swap(
         address recipient,
         bool zeroForOne,
@@ -143,32 +153,50 @@ contract MockV3Pool {
     ) external returns (uint256 amountOut) {
         require(amountIn > 0, "in=0");
         uint256 feeAmount = (amountIn * fee) / 1_000_000; // fee is in pips: 10000 = 1% of 1e6
-        // Uniswap fee is in hundredths of a bip: 10000 = 1% = 10000/1e6
         uint256 amountInLessFee = amountIn - feeAmount;
 
         if (zeroForOne) {
             require(IERC20Minimal(token0).transferFrom(msg.sender, address(this), amountIn), "t0in");
             fees0 += feeAmount;
-            reserve0 += amountInLessFee;
-            // x*y=k
-            require(reserve1 > 0 && reserve0 > amountInLessFee, "empty");
-            uint256 k = (reserve0 - amountInLessFee) * reserve1;
-            uint256 newReserve1 = k / reserve0;
-            amountOut = reserve1 - newReserve1;
-            require(amountOut > 0 && amountOut < reserve1, "out");
-            reserve1 = newReserve1;
-            require(IERC20Minimal(token1).transfer(recipient, amountOut), "t1out");
+
+            if (reserve0 == 0) {
+                // Single-sided liquidity: swapping token0 into a pool that only holds token1.
+                amountOut = (amountInLessFee * _price()) / 1e18;
+                require(amountOut > 0 && amountOut <= reserve1, "out");
+                reserve0 += amountInLessFee;
+                reserve1 -= amountOut;
+                require(IERC20Minimal(token1).transfer(recipient, amountOut), "t1out");
+            } else {
+                reserve0 += amountInLessFee;
+                require(reserve1 > 0 && reserve0 > amountInLessFee, "empty");
+                uint256 k = (reserve0 - amountInLessFee) * reserve1;
+                uint256 newReserve1 = k / reserve0;
+                amountOut = reserve1 - newReserve1;
+                require(amountOut > 0 && amountOut < reserve1, "out");
+                reserve1 = newReserve1;
+                require(IERC20Minimal(token1).transfer(recipient, amountOut), "t1out");
+            }
         } else {
             require(IERC20Minimal(token1).transferFrom(msg.sender, address(this), amountIn), "t1in");
             fees1 += feeAmount;
-            reserve1 += amountInLessFee;
-            require(reserve0 > 0 && reserve1 > amountInLessFee, "empty");
-            uint256 k2 = reserve0 * (reserve1 - amountInLessFee);
-            uint256 newReserve0 = k2 / reserve1;
-            amountOut = reserve0 - newReserve0;
-            require(amountOut > 0 && amountOut < reserve0, "out");
-            reserve0 = newReserve0;
-            require(IERC20Minimal(token0).transfer(recipient, amountOut), "t0out");
+
+            if (reserve1 == 0) {
+                // Single-sided liquidity: swapping token1 into a pool that only holds token0.
+                amountOut = (amountInLessFee * 1e18) / _price();
+                require(amountOut > 0 && amountOut <= reserve0, "out");
+                reserve1 += amountInLessFee;
+                reserve0 -= amountOut;
+                require(IERC20Minimal(token0).transfer(recipient, amountOut), "t0out");
+            } else {
+                reserve1 += amountInLessFee;
+                require(reserve0 > 0 && reserve1 > amountInLessFee, "empty");
+                uint256 k = reserve0 * (reserve1 - amountInLessFee);
+                uint256 newReserve0 = k / reserve1;
+                amountOut = reserve0 - newReserve0;
+                require(amountOut > 0 && amountOut < reserve0, "out");
+                reserve0 = newReserve0;
+                require(IERC20Minimal(token0).transfer(recipient, amountOut), "t0out");
+            }
         }
     }
 
@@ -346,7 +374,6 @@ contract MockSwapRouter {
         address tokenOut;
         uint24 fee;
         address recipient;
-        uint256 deadline;
         uint256 amountIn;
         uint256 amountOutMinimum;
         uint160 sqrtPriceLimitX96;
@@ -362,7 +389,6 @@ contract MockSwapRouter {
         payable
         returns (uint256 amountOut)
     {
-        require(block.timestamp <= params.deadline, "deadline");
         address pool = MockV3Factory(factory).getPool(params.tokenIn, params.tokenOut, params.fee);
         require(pool != address(0), "no pool");
 
