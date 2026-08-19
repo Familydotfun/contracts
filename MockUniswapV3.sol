@@ -410,14 +410,10 @@ contract MockSwapRouter {
         amountOut = MockV3Pool(pool).swap(address(this), zeroForOne, amountIn, params.sqrtPriceLimitX96);
         require(amountOut >= params.amountOutMinimum, "slippage");
 
-        if (params.tokenOut == WETH) {
-            // Unwrap to native ETH for UX parity with app (users hold ETH, not WETH)
-            MockWETH(payable(WETH)).withdraw(amountOut);
-            (bool ok, ) = params.recipient.call{value: amountOut}("");
-            require(ok, "eth out");
-        } else {
-            require(IERC20Minimal(params.tokenOut).transfer(params.recipient, amountOut), "out");
-        }
+        // FamilyLauncher expects ERC-20 output (including WETH) so it can custody
+        // and unwrap itself. Sending native ETH would hit launcher's "no donations"
+        // receive guard.
+        require(IERC20Minimal(params.tokenOut).transfer(params.recipient, amountOut), "out");
     }
 
     function multicall(bytes[] calldata data) external payable returns (bytes[] memory results) {
