@@ -735,7 +735,7 @@ contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
         address vault = IFamilyVaultFactory(vaultFactory).createVault(
             tokenAddr,
             msg.sender,
-            address(0)
+            quoteToken
         );
 
         // Transfer treasury to vault and notify it.
