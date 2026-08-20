@@ -1135,6 +1135,13 @@ contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
         uint256 quoteOut = ISwapRouter(swapRouter).exactInputSingle{value: 0}(params);
                 if (!(quoteOut > 0)) revert SwapZero();
 
+        // For native-ETH quote, unwrap the entire swap output immediately. Wrapper fees
+        // are accounted as ETH (totalFee / creatorFees), so the contract must hold ETH
+        // matching those accruals; otherwise claimFee() reverts with insufficient ETH.
+        if (quoteToken == WETH) {
+            IWETH(WETH).withdraw(quoteOut);
+        }
+
         uint256 fee = (quoteOut * _effectiveFeeBps(tokenAddr, msg.sender, false)) /
             BPS_DENOMINATOR;
         uint256 netQuote = quoteOut - fee;
@@ -1143,7 +1150,6 @@ contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
         _distributeFee(tokenAddr, quoteToken, fee);
 
         if (quoteToken == WETH) {
-            IWETH(WETH).withdraw(netQuote);
             _safeTransferETH(msg.sender, netQuote);
         } else {
                         if (!(IERC20(quoteToken).transfer(msg.sender, netQuote))) revert QuoteTransferFailed();
