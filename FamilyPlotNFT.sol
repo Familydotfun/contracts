@@ -475,7 +475,8 @@ contract FamilyPlotNFT is
     function _intToString(int32 value) internal pure returns (string memory) {
         if (value == 0) return "0";
         bool negative = value < 0;
-        uint256 abs = negative ? uint256(uint32(-value)) : uint256(uint32(value));
+        // Use int256 to avoid overflow on type(int32).min.
+        uint256 abs = negative ? uint256(-int256(value)) : uint256(int256(value));
         uint256 temp = abs;
         uint256 digits;
         while (temp != 0) {

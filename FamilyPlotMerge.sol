@@ -35,22 +35,24 @@ interface IFamilyPlotBinder {
 
 /// @title FamilyPlotMerge — merge adjacent Family City plots into larger territories.
 /// @notice Users can combine plots into one merged NFT following the strict 4× hierarchy:
-///         Estate (2×2 = 4), Great House (4×4 = 16), District (8×8 = 64).
+///         Estate (2×2 = 4), Great House (4×4 = 16), District (8×8 = 64), etc.
 ///
 ///         Merge flow:
 ///         1. User calls initiateMerge(tokenIds, size).
 ///         2. Child NFTs are locked in this contract.
 ///         3. Merged NFT is minted immediately to the user.
 ///         4. 7-day grace period starts. During this window the user can:
-///            - executeChildTBA() to move assets out of child TBAs,
+///            - executeChildTBA() / executeMergedTBA() to move assets out of TBAs,
 ///            - cancelMerge() to undo and reclaim child plots.
-///         5. After 7 days anyone (typically a keeper) calls finalizeMerge() to
-///            burn the child NFTs and make the merge permanent.
+///         5. After 7 days anyone (typically a keeper) calls finalizeMerge() with a
+///            TokenCheck[] list to burn the child NFTs. finalizeMerge reverts if any
+///            declared asset is still in a child TBA, preventing accidental lock.
 ///
 ///         Split flow:
-///         1. Owner of a merged NFT calls split(parentTokenId).
-///         2. The merged TBA must be empty.
-///         3. The merged NFT is burned and the child plots are re-minted.
+///         1. Owner of a merged NFT calls split(parentTokenId, tokens) after sweeping
+///            the merged TBA via executeMergedTBA().
+///         2. The merged TBA must be empty for the supplied TokenCheck list.
+///         3. The merged NFT is burned and the child plots are re-minted and rebound.
 contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
     // ─── Errors ──────────────────────────────────────────────────────────────
     error InvalidMergeSize();
@@ -204,6 +206,24 @@ contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
         return IFamilyPlotTBA(tba).execute{value: msg.value}(to, value, data, 0);
     }
 
+    /// @notice Execute a call from the merged TBA during the grace period.
+    ///         Only the merged NFT owner may call. Used to sweep assets before
+    ///         cancelMerge() or split().
+    function executeMergedTBA(
+        uint256 mergeId,
+        address to,
+        uint256 value,
+        bytes calldata data
+    ) external payable returns (bytes memory result) {
+        PendingMerge storage merge = pendingMerges[mergeId];
+        if (merge.owner == address(0)) revert MergeNotFound();
+        if (merge.finalized) revert GracePeriodExpired();
+        if (plotNft.ownerOf(merge.mergedTokenId) != msg.sender) revert NotMergedOwner();
+
+        address tba = _tbaOf(merge.mergedTokenId);
+        return IFamilyPlotTBA(tba).execute{value: msg.value}(to, value, data, 0);
+    }
+
     /// @notice Cancel a pending merge during the grace period.
     ///         Burns the merged NFT and returns the child plots to the original owner.
     /// @param tokens Token contracts/ids to verify are absent from the merged TBA.
@@ -232,11 +252,17 @@ contract FamilyPlotMerge is IFamilyPlot, Ownable2Step {
 
     /// @notice Finalize a merge after the 7-day grace period.
     ///         Burns child NFTs permanently. Callable by anyone (keeper).
-    function finalizeMerge(uint256 mergeId) external {
+    /// @param tokens Token contracts/ids to verify are absent from every child TBA.
+    function finalizeMerge(uint256 mergeId, TokenCheck[] calldata tokens) external {
         PendingMerge storage merge = pendingMerges[mergeId];
         if (merge.owner == address(0)) revert MergeNotFound();
         if (merge.finalized) revert GracePeriodExpired();
         if (block.timestamp < merge.initiatedAt + GRACE_PERIOD_SECONDS) revert GracePeriodActive();
+
+        // Verify every child TBA is empty for the supplied asset list before burning.
+        for (uint256 i = 0; i < merge.childTokenIds.length; i++) {
+            _requireTbaEmpty(_tbaOf(merge.childTokenIds[i]), tokens);
+        }
 
         merge.finalized = true;
 

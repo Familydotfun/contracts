@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 /// @title FamilyLauncher — direct Uniswap V3 launcher for FamilyToken.
 /// @notice Mints 1B FamilyTokens, sends the user-chosen treasury (5-10%) to a FamilyVault,
 ///         and launches the remainder directly into a locked Uniswap V3 (1% fee) pool at a
-///         fixed quote-token reserve (e.g. 16 ETH / 30,000 USDG). An anti-snipe wrapper taxes
+///         quote-token reserve set by the owner per quote token. An anti-snipe wrapper taxes
 ///         early V3 buys/sells (99% -> 1% over 60s) while the underlying liquidity lives on Uniswap V3.
 /// @dev Owner is expected to be a Safe multisig behind a TimelockController.
 
@@ -491,7 +491,7 @@ contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
 
     /// @notice Set the target reserve for a quote token. This determines the starting V3 price.
     /// @param token Quote token address.
-    /// @param amount Target reserve in raw quote units (e.g. 16 ether for WETH, 30000 ether for USDG).
+    /// @param amount Target reserve in raw quote units for the chosen quote token.
     function setTargetReserve(address token, uint256 amount) external onlyOwner {
                 if (!(token != address(0))) revert ZeroToken();
                 if (!(amount > 0)) revert PriceZero();
@@ -852,7 +852,7 @@ contract FamilyLauncher is Ownable2Step, ReentrancyGuard, Pausable {
             IUniswapV3PoolMinimal(pool).initialize(sqrtPriceX96);
         } else {
             // Front-run recovery path: pool already exists. Only accept it if the
-            // price matches the target $30k market cap, preventing price manipulation.
+            // price matches the configured target reserve for this quote token.
             (uint160 existingSqrtPriceX96, , , , , , ) = IUniswapV3PoolMinimal(pool)
                 .slot0();
             if (existingSqrtPriceX96 != sqrtPriceX96) revert PoolExistsUnsafe();

@@ -29,8 +29,12 @@ interface IFamilyVaultMinimal {
 }
 
 /// @title FamilyPlotRewards — distributes protocol fee share to Families based on land capacity.
-/// @notice Rewards accrue proportionally to a Family's bound land capacity.///         The authorized binder updates capacity when a Family binds/unbinds/merges/splits territory.
+/// @notice Rewards accrue proportionally to a Family's bound land capacity.
+///         The authorized binder updates capacity when a Family binds/unbinds/merges/splits territory.
 ///         Family head claims rewards to the Family Vault.
+/// @dev Rewards notified while no capacity is bound are streamed linearly over
+///      `unallocatedStreamDuration` once capacity becomes non-zero. Families that bind
+///      later during the stream earn from that point forward, not retroactively.
 contract FamilyPlotRewards is Ownable2Step, ReentrancyGuard {
     // ─── Errors ──────────────────────────────────────────────────────────────
     error NotBinder();
@@ -49,7 +53,7 @@ contract FamilyPlotRewards is Ownable2Step, ReentrancyGuard {
     uint256 public rewardPerShare;
     /// @notice Total bound capacity across all Families.
     uint256 public totalCapacity;
-    /// @notice ETH rewards received while totalCapacity was zero; distributed on next capacity add.
+    /// @notice ETH rewards received while totalCapacity was zero.
     uint256 public unallocatedRewards;
     /// @notice familyToken => bound capacity.
     mapping(address => uint256) public capacityOf;
@@ -58,11 +62,22 @@ contract FamilyPlotRewards is Ownable2Step, ReentrancyGuard {
     /// @notice familyToken => rewards already accrued but not yet claimed.
     mapping(address => uint256) public pendingRewards;
 
+    /// @notice Duration over which unallocated rewards are streamed once capacity is non-zero.
+    uint256 public unallocatedStreamDuration = 30 days;
+    /// @notice Start of the current unallocated-reward stream (0 = not streaming).
+    uint256 public unallocatedStreamStart;
+    /// @notice End of the current unallocated-reward stream.
+    uint256 public unallocatedStreamEnd;
+    /// @notice Last timestamp unallocated rewards were released into rewardPerShare.
+    uint256 public lastUnallocatedRelease;
+
     // ─── Events ───────────────────────────────────────────────────────────────
     event BinderUpdated(address indexed newBinder);
     event RewardNotified(uint256 amount, uint256 rewardPerShare);
     event CapacityUpdated(address indexed familyToken, uint256 oldCapacity, uint256 newCapacity);
     event RewardsClaimed(address indexed familyToken, address indexed vault, uint256 amount);
+    event UnallocatedStreamStarted(uint256 start, uint256 end, uint256 amount);
+    event UnallocatedStreamDurationUpdated(uint256 duration);
 
     // ─── Constructor ──────────────────────────────────────────────────────────
     constructor(address _familyLauncher, address initialOwner) Ownable(initialOwner) {
@@ -74,6 +89,18 @@ contract FamilyPlotRewards is Ownable2Step, ReentrancyGuard {
     function setBinder(address _binder) external onlyOwner {
         binder = _binder;
         emit BinderUpdated(_binder);
+    }
+
+    /// @notice Set how long unallocated rewards take to fully release once capacity is bound.
+    function setUnallocatedStreamDuration(uint256 duration) external onlyOwner {
+        require(duration > 0, "duration=0");
+        unallocatedStreamDuration = duration;
+        emit UnallocatedStreamDurationUpdated(duration);
+    }
+
+    /// @notice Permissionless checkpoint that releases streamed unallocated rewards.
+    function checkpoint() external {
+        _releaseUnallocated();
     }
 
     // ─── Rewards ──────────────────────────────────────────────────────────────
@@ -90,7 +117,6 @@ contract FamilyPlotRewards is Ownable2Step, ReentrancyGuard {
     function _notifyReward(uint256 amount) internal {
         if (amount == 0) return;
         if (totalCapacity == 0) {
-            // No capacity yet; hold rewards and distribute once capacity becomes non-zero.
             unallocatedRewards += amount;
             emit RewardNotified(amount, rewardPerShare);
             return;
@@ -114,24 +140,31 @@ contract FamilyPlotRewards is Ownable2Step, ReentrancyGuard {
 
         totalCapacity = totalCapacity - oldCapacity + newCapacity;
         capacityOf[familyToken] = newCapacity;
+
+        // Release any streamed unallocated rewards using the updated total capacity.
+        _releaseUnallocated();
+
         rewardDebt[familyToken] = (newCapacity * rewardPerShare) / 1e18;
 
-        // Distribute rewards that arrived while no capacity was bound.
-        if (totalCapacity > 0 && unallocatedRewards > 0) {
-            rewardPerShare += (unallocatedRewards * 1e18) / totalCapacity;
-            unallocatedRewards = 0;
+        // If capacity drops to zero, stop the stream and keep remaining rewards for next time.
+        if (totalCapacity == 0) {
+            unallocatedStreamStart = 0;
+            unallocatedStreamEnd = 0;
+            lastUnallocatedRelease = 0;
         }
 
         emit CapacityUpdated(familyToken, oldCapacity, newCapacity);
     }
 
     // ─── Claims ───────────────────────────────────────────────────────────────
-    /// @notice Return rewards earned by a Family (pending + accrued).
+    /// @notice Return rewards earned by a Family (pending + accrued), including
+    ///         any unallocated rewards that have streamed up to now.
     function earned(address familyToken) public view returns (uint256) {
         uint256 capacity = capacityOf[familyToken];
         uint256 reward = pendingRewards[familyToken];
         if (capacity > 0) {
-            reward += (capacity * rewardPerShare) / 1e18 - rewardDebt[familyToken];
+            (, uint256 simulatedRps) = _pendingUnallocatedRelease();
+            reward += (capacity * simulatedRps) / 1e18 - rewardDebt[familyToken];
         }
         return reward;
     }
@@ -142,6 +175,8 @@ contract FamilyPlotRewards is Ownable2Step, ReentrancyGuard {
         address head = _getHead(familyToken);
         if (head != msg.sender) revert NotFamilyHead();
 
+        _releaseUnallocated();
+
         uint256 capacity = capacityOf[familyToken];
         uint256 reward = pendingRewards[familyToken];
         if (capacity > 0) {
@@ -149,16 +184,71 @@ contract FamilyPlotRewards is Ownable2Step, ReentrancyGuard {
             rewardDebt[familyToken] = (capacity * rewardPerShare) / 1e18;
         }
         if (reward == 0) revert NoRewards();
-        pendingRewards[familyToken] = 0;
 
         address vault = IFamilyLauncherMinimal(familyLauncher).tokens(familyToken).familyVault;
+        if (vault == address(0) || vault.code.length == 0) revert TransferFailed();
+
         (bool ok, ) = payable(vault).call{value: reward}("");
         if (!ok) revert TransferFailed();
 
+        pendingRewards[familyToken] = 0;
         emit RewardsClaimed(familyToken, vault, reward);
     }
 
-    // ─── Helpers ──────────────────────────────────────────────────────────────
+    // ─── Internal ─────────────────────────────────────────────────────────────
+    /// @notice Release unallocated rewards into rewardPerShare based on elapsed stream time.
+    function _releaseUnallocated() internal {
+        if (totalCapacity == 0 || unallocatedRewards == 0) return;
+
+        if (unallocatedStreamStart == 0) {
+            unallocatedStreamStart = block.timestamp;
+            unallocatedStreamEnd = block.timestamp + unallocatedStreamDuration;
+            lastUnallocatedRelease = block.timestamp;
+            emit UnallocatedStreamStarted(unallocatedStreamStart, unallocatedStreamEnd, unallocatedRewards);
+            return;
+        }
+
+        uint256 releaseUntil = block.timestamp > unallocatedStreamEnd ? unallocatedStreamEnd : block.timestamp;
+        if (releaseUntil <= lastUnallocatedRelease) return;
+
+        uint256 elapsed = releaseUntil - lastUnallocatedRelease;
+        uint256 totalDuration = unallocatedStreamEnd - unallocatedStreamStart;
+        uint256 release = (unallocatedRewards * elapsed) / totalDuration;
+
+        if (block.timestamp >= unallocatedStreamEnd) {
+            release = unallocatedRewards;
+            unallocatedStreamStart = 0;
+            unallocatedStreamEnd = 0;
+            lastUnallocatedRelease = 0;
+        } else {
+            lastUnallocatedRelease = block.timestamp;
+        }
+
+        if (release == 0) return;
+        unallocatedRewards -= release;
+        rewardPerShare += (release * 1e18) / totalCapacity;
+        emit RewardNotified(release, rewardPerShare);
+    }
+
+    /// @notice View: how much of the unallocated stream would be released now.
+    function _pendingUnallocatedRelease() internal view returns (uint256 release, uint256 simulatedRps) {
+        simulatedRps = rewardPerShare;
+        if (totalCapacity == 0 || unallocatedRewards == 0 || unallocatedStreamStart == 0) {
+            return (0, simulatedRps);
+        }
+
+        uint256 releaseUntil = block.timestamp > unallocatedStreamEnd ? unallocatedStreamEnd : block.timestamp;
+        if (releaseUntil <= lastUnallocatedRelease) return (0, simulatedRps);
+
+        uint256 elapsed = releaseUntil - lastUnallocatedRelease;
+        uint256 totalDuration = unallocatedStreamEnd - unallocatedStreamStart;
+        uint256 r = (unallocatedRewards * elapsed) / totalDuration;
+        if (block.timestamp >= unallocatedStreamEnd) {
+            r = unallocatedRewards;
+        }
+        return (r, simulatedRps + (r * 1e18) / totalCapacity);
+    }
+
     function _getHead(address familyToken) internal view returns (address) {
         IFamilyLauncherMinimal.TokenInfo memory info = IFamilyLauncherMinimal(familyLauncher)
             .tokens(familyToken);
