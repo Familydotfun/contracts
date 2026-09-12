@@ -5,11 +5,17 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 
 interface IFamilyVaultGov {
+    function familyToken() external view returns (address);
     function sendETH(address to, uint256 amount) external;
     function sendToken(address token, address to, uint256 amount) external;
     function sendNFT(address nft, address to, uint256 tokenId) external;
     function acceptController() external;
     function rotateController(address newGovernance) external;
+}
+
+/// @notice Succession module surface for the SetHead proposal type.
+interface IFamilySuccessionGov {
+    function settleSuccession(address token, address newHead) external;
 }
 
 /// @notice External registry that decides who can vote and with what weight.
@@ -40,6 +46,9 @@ contract FamilyGovernance is ReentrancyGuard {
     IFamilyVaultGov public immutable vault;
     /// @notice Deployer of this governance contract (family founder or backend).
     address public immutable founder;
+    /// @notice Succession module this council may settle through (SetHead).
+    ///         Set by the founder; defaults to zero (SetHead disabled).
+    address public successionModule;
 
     address[] private _signers;
     mapping(address => bool) public isSigner;
@@ -52,19 +61,24 @@ contract FamilyGovernance is ReentrancyGuard {
         TransferToken,
         TransferNFT,
         UpdateMultisig,
-        UpdateController
+        UpdateController,
+        UpdateVoterRegistry,
+        UpdateVoteThreshold,
+        SetHead
     }
 
     struct ExecProposal {
         address proposer;
         ExecKind kind;
-        address to; // recipient (transfers) / new controller (UpdateController)
+        address to; // recipient (transfers) / new controller (UpdateController) / registry (UpdateVoterRegistry)
         address token; // ERC-20 / NFT contract (unused for ETH)
-        uint256 amount; // wei / token amount / NFT tokenId
+        uint256 amount; // wei / token amount / NFT tokenId / vote threshold (UpdateVoteThreshold)
         /// @notice Off-chain community vote reference.
         bytes32 voteRef;
         /// @notice Signer-set epoch at creation.
         uint64 epoch;
+        /// @notice Timestamp after which confirm/execute revert ("proposal expired").
+        uint64 expiry;
         uint256 confirmCount;
         bool executed;
         bool cancelled;
@@ -92,6 +106,12 @@ contract FamilyGovernance is ReentrancyGuard {
     /// @notice execId => voter => already submitted.
     mapping(uint256 => mapping(address => bool)) public hasVoted;
 
+    // ─── Proposal expiry ──────────────────────────────────────────────────────
+    uint256 public constant MIN_PROPOSAL_TTL = 1 hours;
+    uint256 public constant MAX_PROPOSAL_TTL = 30 days;
+    /// @notice Lifetime of newly created proposals (confirm/execute revert after it).
+    uint256 public proposalTtl = 7 days;
+
     struct Vote {
         address voter;
         bytes signature;
@@ -115,6 +135,7 @@ contract FamilyGovernance is ReentrancyGuard {
     event VoterRegistryUpdated(address indexed registry);
     event VoteThresholdUpdated(uint256 threshold);
     event VotesRequiredUpdated(bool required);
+    event ProposalTtlUpdated(uint256 ttl);
     event VotesSubmitted(uint256 indexed execId, uint256 totalWeight, uint256 voterCount);
 
     modifier onlySigner() {
@@ -151,22 +172,27 @@ contract FamilyGovernance is ReentrancyGuard {
 
     // ─── Vote enforcement admin ───────────────────────────────────────────────
 
-    /// @notice Set the registry that decides eligible voters and weights.
-    function setVoterRegistry(address registry) external onlyOwnerOrSigner {
-        voterRegistry = IFamilyVoterRegistry(registry);
-        emit VoterRegistryUpdated(registry);
-    }
-
-    /// @notice Set the vote-weight threshold required for execution.
-    function setVoteThreshold(uint256 threshold) external onlyOwnerOrSigner {
-        voteThreshold = threshold;
-        emit VoteThresholdUpdated(threshold);
-    }
-
     /// @notice Toggle whether on-chain vote weight is required before execution.
+    /// @dev Enable-only: once turned on it cannot be turned back off.
     function setVotesRequired(bool required) external onlyOwnerOrSigner {
+        if (!required && votesRequired) revert("votes locked on");
         votesRequired = required;
         emit VotesRequiredUpdated(required);
+    }
+
+    /// @notice Set proposal lifetime for NEW proposals (bounds: 1 hour .. 30 days).
+    function setProposalTtl(uint256 ttl) external {
+        require(msg.sender == founder, "only founder");
+        require(ttl >= MIN_PROPOSAL_TTL && ttl <= MAX_PROPOSAL_TTL, "ttl out of bounds");
+        proposalTtl = ttl;
+        emit ProposalTtlUpdated(ttl);
+    }
+
+    /// @notice Point the council at the succession module it may settle through.
+    ///         Founder only. Set to zero to disable SetHead proposals.
+    function setSuccessionModule(address module) external {
+        require(msg.sender == founder, "only founder");
+        successionModule = module;
     }
 
     // ─── Proposals (council only) ────────────────────────────────────────────
@@ -225,6 +251,37 @@ contract FamilyGovernance is ReentrancyGuard {
         emit ControllerUpdateProposed(execId, msg.sender, newGovernance, voteRef);
     }
 
+    /// @notice Propose setting (or clearing, with address(0)) the voter registry.
+    ///         Only executable via the council flow — no direct setter remains.
+    function proposeVoterRegistry(address registry, bytes32 voteRef)
+        external
+        onlySigner
+        returns (uint256 execId)
+    {
+        execId = _newExec(ExecKind.UpdateVoterRegistry, registry, address(0), 0, voteRef);
+    }
+
+    /// @notice Propose setting the vote-weight threshold required for execution.
+    function proposeVoteThreshold(uint256 threshold, bytes32 voteRef)
+        external
+        onlySigner
+        returns (uint256 execId)
+    {
+        execId = _newExec(ExecKind.UpdateVoteThreshold, address(0), address(0), threshold, voteRef);
+    }
+
+    /// @notice Propose installing a new head via the succession module. Executed
+    ///         after the normal confirm threshold (and off-chain vote, if enabled).
+    function proposeSetHead(address newHead, bytes32 voteRef)
+        external
+        onlySigner
+        returns (uint256 execId)
+    {
+        require(newHead != address(0), "head=0");
+        require(successionModule != address(0), "no succession module");
+        execId = _newExec(ExecKind.SetHead, newHead, address(0), 0, voteRef);
+    }
+
     function _newExec(ExecKind kind, address to, address token, uint256 amount, bytes32 voteRef)
         internal
         returns (uint256 execId)
@@ -239,6 +296,7 @@ contract FamilyGovernance is ReentrancyGuard {
             amount: amount,
             voteRef: voteRef,
             epoch: uint64(signerEpoch),
+            expiry: uint64(block.timestamp + proposalTtl),
             confirmCount: 0,
             executed: false,
             cancelled: false
@@ -247,7 +305,11 @@ contract FamilyGovernance is ReentrancyGuard {
         hasConfirmed[execId][msg.sender] = true;
         executions[execId].confirmCount = 1;
         emit ExecutionConfirmed(execId, msg.sender, 1);
-        if (kind != ExecKind.UpdateMultisig && kind != ExecKind.UpdateController) {
+        if (
+            kind != ExecKind.UpdateMultisig && kind != ExecKind.UpdateController &&
+            kind != ExecKind.UpdateVoterRegistry && kind != ExecKind.UpdateVoteThreshold &&
+            kind != ExecKind.SetHead
+        ) {
             emit TransferProposed(execId, msg.sender, kind, to, token, amount, voteRef);
         }
     }
@@ -265,13 +327,15 @@ contract FamilyGovernance is ReentrancyGuard {
 
         bytes32 digest = keccak256(
             abi.encodePacked(
+                block.chainid,
                 address(this),
                 execId,
                 e.voteRef,
                 e.kind,
                 e.to,
                 e.token,
-                e.amount
+                e.amount,
+                e.expiry
             )
         );
         // Off-chain voters sign the standard Ethereum message for this digest.
@@ -307,6 +371,7 @@ contract FamilyGovernance is ReentrancyGuard {
         ExecProposal storage e = executions[execId];
         require(e.proposer != address(0), "unknown");
         require(!e.executed && !e.cancelled, "closed");
+        require(block.timestamp <= e.expiry, "proposal expired");
         require(e.epoch == signerEpoch, "stale epoch");
         require(!hasConfirmed[execId][msg.sender], "already confirmed");
 
@@ -332,6 +397,7 @@ contract FamilyGovernance is ReentrancyGuard {
         ExecProposal storage e = executions[execId];
         require(e.proposer != address(0), "unknown");
         require(!e.executed && !e.cancelled, "closed");
+        require(block.timestamp <= e.expiry, "proposal expired");
         require(e.epoch == signerEpoch, "stale epoch");
         require(e.confirmCount >= multisigThreshold, "need multisig");
 
@@ -351,6 +417,15 @@ contract FamilyGovernance is ReentrancyGuard {
             _executeMultisigUpdate(execId);
         } else if (e.kind == ExecKind.UpdateController) {
             vault.rotateController(e.to);
+        } else if (e.kind == ExecKind.UpdateVoterRegistry) {
+            _setVoterRegistry(e.to);
+        } else if (e.kind == ExecKind.UpdateVoteThreshold) {
+            _setVoteThreshold(e.amount);
+        } else if (e.kind == ExecKind.SetHead) {
+            IFamilySuccessionGov(successionModule).settleSuccession(
+                vault.familyToken(),
+                e.to
+            );
         } else {
             revert("bad kind");
         }
@@ -375,6 +450,7 @@ contract FamilyGovernance is ReentrancyGuard {
             uint256 amount,
             bytes32 voteRef,
             uint64 epoch,
+            uint64 expiry,
             uint256 confirmCount,
             bool executed,
             bool cancelled,
@@ -389,20 +465,34 @@ contract FamilyGovernance is ReentrancyGuard {
         amount = e.amount;
         voteRef = e.voteRef;
         epoch = e.epoch;
+        expiry = e.expiry;
         confirmCount = e.confirmCount;
         executed = e.executed;
         cancelled = e.cancelled;
         readyToExecute =
             !e.executed && !e.cancelled && e.epoch == signerEpoch &&
+            block.timestamp <= e.expiry &&
             e.confirmCount >= multisigThreshold && e.proposer != address(0) &&
             (!votesRequired || proposalVoteWeight[execId] >= voteThreshold);
     }
 
     // ─── Internal ────────────────────────────────────────────────────────────
 
+    /// @dev Only reachable via an executed council proposal (UpdateVoterRegistry).
+    function _setVoterRegistry(address registry) internal {
+        voterRegistry = IFamilyVoterRegistry(registry);
+        emit VoterRegistryUpdated(registry);
+    }
+
+    /// @dev Only reachable via an executed council proposal (UpdateVoteThreshold).
+    function _setVoteThreshold(uint256 threshold) internal {
+        voteThreshold = threshold;
+        emit VoteThresholdUpdated(threshold);
+    }
+
     function _validateMultisig(address[] memory signers, uint256 threshold) internal pure {
-        require(signers.length >= 2, "need 2+ signers");
-        require(threshold >= 2 && threshold <= signers.length, "threshold 2..n");
+        require(signers.length >= 1, "need 1+ signers");
+        require(threshold >= 1 && threshold <= signers.length, "threshold 1..n");
         for (uint256 i = 0; i < signers.length; i++) {
             require(signers[i] != address(0), "signer=0");
             for (uint256 j = i + 1; j < signers.length; j++) {

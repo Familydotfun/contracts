@@ -34,15 +34,15 @@ interface IFamilySuccessionFees {
 
 /// @title FamilyLpLocker — permanent Uniswap V3 position locker with on-chain fee split
 /// @notice LP NFTs are held forever; there is no withdrawal function. DEX fees are
-///         split 40% Family Vault / 30% protocol / 30% creator (head) and can be
+///         split 50% creator (head) / 20% Family Vault / 30% protocol and can be
 ///         collected permissionlessly by anyone.
 /// @dev Collect only splits the delta from this collect — never the full locker balance
 ///      (avoids cross-family WETH contamination when many positions share a token).
 contract FamilyLpLocker is Ownable2Step, ReentrancyGuard, IERC721Receiver {
     uint256 public constant LOCK_DURATION = 3650 days; // ~10 years
-    uint256 public constant VAULT_FEE_SHARE_BPS = 4000;
+    uint256 public constant CREATOR_FEE_SHARE_BPS = 5000;
+    uint256 public constant VAULT_FEE_SHARE_BPS = 2000;
     uint256 public constant PROTOCOL_FEE_SHARE_BPS = 3000;
-    uint256 public constant CREATOR_FEE_SHARE_BPS = 3000;
     uint256 public constant BPS_DENOMINATOR = 10000;
     uint128 public constant MAX_UINT128 = type(uint128).max;
 
@@ -162,7 +162,7 @@ contract FamilyLpLocker is Ownable2Step, ReentrancyGuard, IERC721Receiver {
         p.feeRecipient = newHead;
     }
 
-    /// @notice Collect Uniswap fees and split 40% vault / 30% protocol / 30% creator.
+    /// @notice Collect Uniswap fees and split 50% creator / 20% vault / 30% protocol.
     /// @dev Splits only the balance *delta* from this collect — not the entire locker balance.
     ///      During succession, the creator leg is paid to the Family Vault (not frozen).
     function collectFees(address familyToken) external nonReentrant returns (uint256 a0, uint256 a1) {

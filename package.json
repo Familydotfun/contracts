@@ -1,0 +1,36 @@
+{
+  "name": "launcher",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Launcher — multichain bonding-curve token factory (Arc + Robinhood)",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "deploy:arcTestnet": "hardhat run scripts/deployLauncherArc.ts --network arcTestnet",
+    "deploy:mockRouterArc": "hardhat run scripts/deployMockRouterArc.ts --network arcTestnet",
+    "deploy:mockRouterRobinhoodTestnet": "hardhat run scripts/deployMockRouter.ts --network robinhoodTestnet",
+    "deploy:mockRouterRobinhood": "hardhat run scripts/deployMockRouter.ts --network robinhood",
+    "deploy:bothTestnets": "bash scripts/deployBothTestnets.sh",
+    "deploy:mockV3": "hardhat run scripts/deployMockUniswapV3.ts --network hardhat"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "@openzeppelin/merkle-tree": "^1.0.7",
+    "@uniswap/v3-core": "^1.0.0",
+    "@uniswap/v3-periphery": "^1.4.4",
+    "canonical-weth": "^1.4.0",
+    "ethers": "^6.13.5",
+    "hardhat": "^2.22.19"
+  },
+  "dependencies": {
+    "@nomicfoundation/hardhat-ethers": "^3.0.8",
+    "@openzeppelin/contracts": "^5.3.0",
+    "@openzeppelin/contracts-upgradeable": "^5.3.0",
+    "@openzeppelin/hardhat-upgrades": "^3.9.0",
+    "@openzeppelin/upgrades-core": "^1.43.0",
+    "@uniswap/v4-core": "^1.0.2",
+    "@uniswap/v4-periphery": "^1.0.3",
+    "dotenv": "^16.5.0",
+    "solmate": "^6.8.0"
+  }
+}

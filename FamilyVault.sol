@@ -36,11 +36,25 @@ contract FamilyVault is ReentrancyGuard, IERC721Receiver {
     /// @notice Succession head (display / product). Cannot move funds.
     address public head;
 
+    /// @notice Time a nominee must wait before acceptController succeeds.
+    uint256 public constant NOMINATION_DELAY = 72 hours;
+    /// @notice Timestamp of the current (or last cancelled) nomination.
+    uint256 public nominationTime;
+
     /// @notice Governance contract authorized to move assets. Set by founder/head via
     ///         two-step acceptance; rotatable by the current controller (governance migration).
     address public controller;
     /// @notice Controller nominee awaiting acceptance. Founder/head can cancel/replace.
     address public pendingController;
+
+    /// @notice Founder-initiated recovery when the controller is bricked.
+    uint256 public constant RESET_DELAY = 30 days;
+    /// @notice Recovery nominee awaiting executeControllerReset.
+    address public pendingReset;
+    /// @notice Timestamp after which executeControllerReset succeeds.
+    uint256 public resetTime;
+    /// @notice Controller address at propose time — a rotation since then cancels the reset.
+    address public resetOriginController;
 
     // ─── Events ──────────────────────────────────────────────────────────────
     event EndowmentReceived(uint256 amount);
@@ -51,6 +65,9 @@ contract FamilyVault is ReentrancyGuard, IERC721Receiver {
     event ControllerNominationCancelled(address indexed nominee);
     event ControllerSet(address indexed controller);
     event ControllerRotated(address indexed oldController, address indexed newController);
+    event ControllerResetProposed(address indexed originController, address indexed newController, uint256 resetTime);
+    event ControllerResetExecuted(address indexed oldController, address indexed newController);
+    event ControllerResetCancelled(address indexed newController);
     event AssetSent(address indexed token, address indexed to, uint256 amount);
     event NftSent(address indexed nft, address indexed to, uint256 tokenId);
 
@@ -101,22 +118,34 @@ contract FamilyVault is ReentrancyGuard, IERC721Receiver {
     // ─── Controller wiring ───────────────────────────────────────────────────
 
     /// @notice Step 1: nominate a governance contract. Until accepted the vault is frozen.
-    ///         Founder or head may replace/cancel the nomination while pending.
+    ///         Founder, head, or the factory may replace/cancel the nomination while pending.
+    ///         Re-nominating restarts the 72h acceptance delay.
     function setController(address governance) external {
-        require(msg.sender == founder || msg.sender == head, "only founder/head");
+        require(
+            msg.sender == founder || msg.sender == head || msg.sender == factory,
+            "only founder/head/factory"
+        );
         require(controller == address(0), "controller set");
         require(governance != address(0), "gov=0");
         require(governance.code.length > 0, "not contract");
         pendingController = governance;
+        nominationTime = block.timestamp;
         emit ControllerNominated(governance);
     }
 
-    /// @notice Step 2: the nominated governance contract accepts control.
+    /// @notice Step 2: the nominated governance contract accepts control, after the
+    ///         nomination delay. The factory may also accept on behalf of the nominee
+    ///         during external activation — same delay applies.
     function acceptController() external {
-        require(msg.sender == pendingController, "not nominee");
+        require(
+            msg.sender == pendingController || msg.sender == factory,
+            "not nominee/factory"
+        );
         require(controller == address(0), "controller set");
+        require(block.timestamp >= nominationTime + NOMINATION_DELAY, "nomination pending");
         controller = pendingController;
         pendingController = address(0);
+        nominationTime = 0;
         emit ControllerSet(controller);
     }
 
@@ -126,6 +155,7 @@ contract FamilyVault is ReentrancyGuard, IERC721Receiver {
         require(pendingController != address(0), "no nominee");
         address nominee = pendingController;
         pendingController = address(0);
+        nominationTime = 0;
         emit ControllerNominationCancelled(nominee);
     }
 
@@ -136,6 +166,47 @@ contract FamilyVault is ReentrancyGuard, IERC721Receiver {
         require(newGovernance.code.length > 0, "not contract");
         emit ControllerRotated(controller, newGovernance);
         controller = newGovernance;
+    }
+
+    // ─── Founder recovery from a bricked controller ──────────────────────────
+
+    /// @notice Step 1 of founder recovery: propose replacing a bricked/stuck controller.
+    ///         Anyone may execute after RESET_DELAY, unless the controller rotated
+    ///         in the meantime (rotation cancels the reset).
+    function proposeControllerReset(address newController) external {
+        require(msg.sender == founder, "only founder");
+        require(controller != address(0), "no controller");
+        require(newController != address(0), "gov=0");
+        require(newController.code.length > 0, "not contract");
+        pendingReset = newController;
+        resetTime = block.timestamp + RESET_DELAY;
+        resetOriginController = controller;
+        emit ControllerResetProposed(controller, newController, resetTime);
+    }
+
+    /// @notice Step 2: install the recovery controller. Cancels automatically if the
+    ///         controller changed since the proposal (e.g. it recovered on its own).
+    function executeControllerReset() external {
+        require(pendingReset != address(0), "no reset");
+        require(block.timestamp >= resetTime, "reset pending");
+        require(controller == resetOriginController, "controller rotated");
+        address oldController = controller;
+        controller = pendingReset;
+        pendingReset = address(0);
+        resetTime = 0;
+        resetOriginController = address(0);
+        emit ControllerResetExecuted(oldController, controller);
+    }
+
+    /// @notice The founder (or the current controller itself) can cancel a pending reset.
+    function cancelControllerReset() external {
+        require(msg.sender == founder || msg.sender == controller, "only founder/controller");
+        require(pendingReset != address(0), "no reset");
+        address nominee = pendingReset;
+        pendingReset = address(0);
+        resetTime = 0;
+        resetOriginController = address(0);
+        emit ControllerResetCancelled(nominee);
     }
 
     // ─── Views ───────────────────────────────────────────────────────────────
